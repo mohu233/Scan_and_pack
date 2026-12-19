@@ -25,6 +25,8 @@
 #include <QStandardPaths>
 #include <QPushButton>
 #include <QLineEdit>
+#include <QDoubleSpinBox>
+#include <QComboBox>
 #include <QTextEdit>
 #include <QScrollArea>
 #include <QListWidget>
@@ -32,12 +34,14 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QSignalBlocker>
+#include <QStyle>
 #include <QTextStream>
 #include <QTimer>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QGridLayout>
 #include <QKeyEvent>
+#include <QEvent>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 #include <QtCore/private/qzipreader_p.h>
@@ -45,12 +49,41 @@
 #include <utility>
 #include <algorithm>
 #include <limits>
+#include <cmath>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <mmsystem.h>
 #endif
 
 namespace {
+// Run after Qt's focus/click handling so it cannot clear the numeric selection.
+class SelectWeightOnEntryFilter : public QObject
+{
+public:
+    explicit SelectWeightOnEntryFilter(QDoubleSpinBox *input)
+        : QObject(input), input(input)
+    {
+        input->installEventFilter(this);
+        if (auto *editor = input->findChild<QLineEdit *>())
+            editor->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::FocusIn || event->type() == QEvent::MouseButtonRelease) {
+            QTimer::singleShot(0, input, [input = input] {
+                if (input->isEnabled() && input->hasFocus())
+                    input->selectAll();
+            });
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    QDoubleSpinBox *input;
+};
+
 // Scanner Enter terminators advance through box slots instead of activating
 // QDialog's automatically assigned default button and submitting early.
 class WarehouseGroupDialog : public QDialog
@@ -201,15 +234,16 @@ MainWindow::MainWindow(QWidget *parent)
         QDir::setCurrent(desktopPath);
 
     setWindowTitle(QStringLiteral("扫码入库"));
-    ui->label_8->setText(QStringLiteral("历史扫码数据"));
-    ui->label_7->setText(QStringLiteral("当前FNSKU"));
+    ui->label_8->setText(QStringLiteral("装箱明细"));
+    ui->label_18->setText(QStringLiteral("计划进度"));
+    ui->label_7->setText(QStringLiteral("最近扫描"));
     ui->label_6->clear();
     ui->label_wh_current->clear();
-    ui->label_5->setText(QStringLiteral("扫码输入"));
+    ui->label_5->setText(QStringLiteral("扫描商品 FNSKU"));
     ui->label_10->setText(QStringLiteral("当前箱号"));
     ui->label_9->setText(QStringLiteral("添加箱号"));
-    ui->pushButton_3->setText(QStringLiteral("上一个箱子"));
-    ui->pushButton_4->setText(QStringLiteral("下一个箱子"));
+    ui->pushButton_3->setText(QStringLiteral("上一箱"));
+    ui->pushButton_4->setText(QStringLiteral("下一箱"));
     ui->pushButton_5->setText(QStringLiteral("创建箱号"));
     ui->textEdit_2->setReadOnly(true);
     ui->textEdit_wh_box->setReadOnly(true);
@@ -232,6 +266,9 @@ MainWindow::MainWindow(QWidget *parent)
     ui->pushButton_wh_create->setText(QStringLiteral("创建一组（5个箱子）"));
     ui->pushButton_wh_prev->hide();
     ui->pushButton_wh_next->hide();
+    ui->sealSizeCombo->setCurrentIndex(-1);
+    ui->sealWeightInput->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    new SelectWeightOnEntryFilter(ui->sealWeightInput);
 
     const auto oldChildren = ui->scrollAreaWidgetContents->findChildren<QWidget *>(
         QString(), Qt::FindDirectChildrenOnly);
@@ -240,6 +277,7 @@ MainWindow::MainWindow(QWidget *parent)
     historyLayout = new QVBoxLayout(ui->scrollAreaWidgetContents);
     historyLayout->setContentsMargins(8, 8, 8, 8);
     historyLayout->setSpacing(8);
+    historyLayout->setSizeConstraint(QLayout::SetMinimumSize);
     historyLayout->addStretch();
 
     const auto oldWarehouseChildren = ui->scrollAreaWidgetContents_wh_history->findChildren<QWidget *>(
@@ -272,6 +310,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(ui->pushButton_5, &QPushButton::clicked, this, &MainWindow::createBox);
     connect(ui->lineEdit, &QLineEdit::returnPressed, this, &MainWindow::createBox);
+    connect(ui->sealBoxButton, &QPushButton::clicked, this, &MainWindow::sealCurrentBox);
     connect(ui->pushButton_3, &QPushButton::clicked, this, [this] { switchBox(-1); });
     connect(ui->pushButton_4, &QPushButton::clicked, this, [this] { switchBox(1); });
     connect(ui->textEdit, &QTextEdit::textChanged, this, &MainWindow::processScanInput);
@@ -320,6 +359,7 @@ MainWindow::MainWindow(QWidget *parent)
     loadProductIndexXlsx();
     updateIndexUi(productIndex.size());
     restoreSessionState();
+    if (records.isEmpty()) { rebuildHistory(); rebuildPackingPlan(); }
     updateModeUi();
     focusPackingInput();
 }
@@ -401,15 +441,15 @@ void MainWindow::setIndexSyncUi(bool syncing, const QString &text)
 void MainWindow::applyIndustrialStyle()
 {
     setMinimumSize(1120, 760);
-    resize(1400, 850);
-    ui->gridLayout->setColumnStretch(1, 3);
-    ui->gridLayout->setColumnStretch(2, 5);
-    ui->gridLayout->setColumnStretch(3, 2);
+    resize(1480, 920);
+    ui->gridLayout->setColumnStretch(1, 4);
+    ui->gridLayout->setColumnStretch(2, 7);
+    ui->gridLayout->setColumnStretch(3, 3);
     ui->horizontalLayout_wh->setStretch(0, 4);
     ui->horizontalLayout_wh->setStretch(1, 5);
     ui->horizontalLayout_wh->setStretch(2, 3);
-    ui->horizontalLayout_8->setStretch(0, 1);
-    ui->horizontalLayout_8->setStretch(1, 1);
+    ui->horizontalLayout_8->setStretch(0, 4);
+    ui->horizontalLayout_8->setStretch(1, 3);
     ui->horizontalLayout_wh_overview->setStretch(0, 2);
     ui->horizontalLayout_wh_overview->setStretch(1, 1);
     ui->verticalLayout_wh_sidebar->setSpacing(4);
@@ -427,94 +467,197 @@ void MainWindow::applyIndustrialStyle()
     sidebarScroll->setWidget(sidebar);
     sidebarScroll->setStyleSheet(QStringLiteral("QScrollArea#warehouseSidebarScroll { border:none; background:transparent; }"));
     ui->horizontalLayout_wh->addWidget(sidebarScroll, 3);
+    ui->gridLayout->removeItem(ui->verticalLayout);
+    auto *looseSidebar = new QWidget(ui->tab);
+    looseSidebar->setLayout(ui->verticalLayout);
+    ui->verticalLayout->setContentsMargins(0, 0, 0, 0);
+    ui->verticalLayout->setSpacing(4);
+    ui->verticalLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    auto *looseSidebarScroll = new QScrollArea(ui->tab);
+    looseSidebarScroll->setObjectName(QStringLiteral("looseSidebarScroll"));
+    looseSidebarScroll->setWidgetResizable(true);
+    looseSidebarScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    looseSidebarScroll->setFrameShape(QFrame::NoFrame);
+    looseSidebarScroll->setWidget(looseSidebar);
+    looseSidebarScroll->setStyleSheet(QStringLiteral("QScrollArea#looseSidebarScroll { border:none; background:transparent; }"));
+    ui->gridLayout->addWidget(looseSidebarScroll, 0, 3);
+    for (QPushButton *button : {ui->pushButton_3, ui->pushButton_4})
+        button->setStyleSheet(QStringLiteral("padding:6px 4px; font-size:13px;"));
     ui->openGLWidget->hide();
+    sidebar->setObjectName(QStringLiteral("operationPanel"));
+    looseSidebar->setObjectName(QStringLiteral("operationPanel"));
+    sidebar->setAttribute(Qt::WA_StyledBackground, true);
+    looseSidebar->setAttribute(Qt::WA_StyledBackground, true);
+    clearPackingPlanButton = new QPushButton(QStringLiteral("清除装箱计划"), looseSidebar);
+    clearPackingPlanButton->setObjectName(QStringLiteral("clearPackingPlanButton"));
+    warehouseClearPackingPlanButton = new QPushButton(QStringLiteral("清除装箱计划"), sidebar);
+    warehouseClearPackingPlanButton->setObjectName(QStringLiteral("warehouseClearPackingPlanButton"));
+    for (auto *button : {clearPackingPlanButton, warehouseClearPackingPlanButton}) {
+        button->setProperty("compactAction", true);
+        button->setToolTip(QStringLiteral("清除当前计划，保留装箱记录"));
+        connect(button, &QPushButton::clicked, this, &MainWindow::confirmClearPackingPlan);
+    }
+    const auto arrangeActions = [](QVBoxLayout *layout, const QList<QPushButton *> &files,
+                                   const QList<QPushButton *> &settings, QPushButton *clearPlan, QPushButton *clearData) {
+        for (QPushButton *button : files + settings) layout->removeWidget(button);
+        layout->removeWidget(clearData);
+        for (int i = layout->count() - 1; i >= 0; --i) {
+            if (layout->itemAt(i)->spacerItem()) delete layout->takeAt(i);
+        }
+        layout->setContentsMargins(12, 12, 12, 12);
+        layout->setSpacing(8);
+        int insertion = qMax(0, layout->count() - 2);
+        const auto section = [&](const QString &name, const QList<QPushButton *> &buttons) {
+            auto *caption = new QLabel(name, layout->parentWidget());
+            caption->setObjectName(QStringLiteral("sectionCaption"));
+            layout->insertWidget(insertion++, caption);
+            auto *grid = new QGridLayout;
+            grid->setSpacing(6);
+            for (int i = 0; i < buttons.size(); ++i) grid->addWidget(buttons.at(i), i / 2, i % 2);
+            grid->setColumnStretch(0, 1); grid->setColumnStretch(1, 1);
+            layout->insertLayout(insertion++, grid);
+            return grid;
+        };
+        auto *fileGrid = section(QStringLiteral("装箱文件"), files);
+        fileGrid->addWidget(clearPlan, fileGrid->rowCount(), 0, 1, 2);
+        section(QStringLiteral("数据与设置"), settings);
+        layout->insertWidget(insertion++, clearData);
+        for (const auto &button : files + settings) {
+            button->setToolTip(button->text());
+            button->setProperty("compactAction", true);
+        }
+        files.at(0)->setText(QStringLiteral("导入计划"));
+        files.at(1)->setText(QStringLiteral("计划模板"));
+        files.at(2)->setText(QStringLiteral("加载装箱单"));
+        files.at(3)->setText(QStringLiteral("导出装箱单"));
+        settings.at(2)->setText(QStringLiteral("领星配置"));
+        clearData->setText(QStringLiteral("清空装箱数据"));
+    };
+    arrangeActions(ui->verticalLayout,
+        {ui->pushButton, ui->pushButton_12, ui->pushButton_7, ui->pushButton_6},
+        {ui->pushButton_8, ui->pushButton_9, ui->pushButton_2}, clearPackingPlanButton, ui->pushButton_clear_data);
+    arrangeActions(ui->verticalLayout_wh_sidebar,
+        {ui->pushButton_wh_import_plan, ui->pushButton_wh_export_template, ui->pushButton_wh_load_list, ui->pushButton_wh_export_list},
+        {ui->pushButton_wh_update_index, ui->pushButton_wh_open_index, ui->pushButton_wh_token}, warehouseClearPackingPlanButton, ui->pushButton_wh_clear_data);
+    ui->gridLayout_2->setContentsMargins(16, 12, 16, 12);
+    ui->gridLayout_2->setVerticalSpacing(12);
+    ui->gridLayout_2->removeWidget(ui->tabWidget);
+    auto *header = new QWidget(ui->centralwidget);
+    header->setObjectName(QStringLiteral("workspaceHeader"));
+    header->setAttribute(Qt::WA_StyledBackground, true);
+    auto *headerLayout = new QHBoxLayout(header);
+    headerLayout->setContentsMargins(18, 12, 18, 12);
+    auto *heading = new QVBoxLayout;
+    heading->setSpacing(2);
+    auto *title = new QLabel(QStringLiteral("扫码装箱"), header);
+    title->setObjectName(QStringLiteral("workspaceTitle"));
+    auto *subtitle = new QLabel(QStringLiteral("散货装箱 / 五箱分仓"), header);
+    subtitle->setObjectName(QStringLiteral("workspaceSubtitle"));
+    heading->addWidget(title); heading->addWidget(subtitle);
+    headerLayout->addLayout(heading);
+    headerLayout->addStretch();
+    auto *summary = new QLabel(header);
+    summary->setObjectName(QStringLiteral("workspaceSummary"));
+    headerLayout->addWidget(summary);
+    auto *version = new QLabel(ui->label_11->text().remove(QStringLiteral("版本 ")), header);
+    version->setObjectName(QStringLiteral("versionBadge"));
+    headerLayout->addSpacing(12); headerLayout->addWidget(version);
+    ui->gridLayout_2->addWidget(header, 0, 0);
+    ui->gridLayout_2->addWidget(ui->tabWidget, 1, 0);
+    ui->gridLayout_2->setRowStretch(1, 1);
+    ui->gridLayout->setContentsMargins(0, 8, 0, 0);
+    ui->gridLayout->setHorizontalSpacing(12);
+    ui->horizontalLayout_wh->setContentsMargins(0, 8, 0, 0);
+    ui->horizontalLayout_wh->setSpacing(12);
+    ui->horizontalLayout_8->setSpacing(12);
+    ui->horizontalLayout_wh_overview->setSpacing(12);
+    ui->verticalLayout_7->setSpacing(8);
+    ui->verticalLayout_7->setStretch(0, 0);
+    ui->verticalLayout_7->setStretch(1, 0);
+    ui->verticalLayout_7->setStretch(2, 1);
+    ui->verticalLayout_7->setStretch(3, 0);
+    ui->sealBoxPanel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    ui->sealBoxTitle->setText(QStringLiteral("称重封箱"));
+
 
     setStyleSheet(QStringLiteral(R"(
-        QMainWindow, QWidget#centralwidget { background-color:#eef2f6; color:#263238; }
-        QLabel { font-family:"Microsoft YaHei UI"; font-size:14px; }
+        QWidget { font-family:"Microsoft YaHei UI"; font-size:13px; color:#334155; }
+        QMainWindow, QWidget#centralwidget { background:#f3f6fb; }
+        QWidget#workspaceHeader { background:white; border:1px solid #e2e8f0; border-radius:12px; }
+        QLabel#workspaceTitle { color:#172b4d; font-size:23px; font-weight:700; }
+        QLabel#workspaceSubtitle { color:#94a3b8; font-size:12px; }
+        QLabel#workspaceSummary { color:#64748b; font-size:13px; }
+        QLabel#versionBadge { color:#52647c; background:#f1f5f9; border-radius:6px; padding:6px 10px; font-size:12px; }
+        QTabWidget::pane { border:none; background:transparent; }
+        QTabBar::tab { background:transparent; color:#64748b; border:none; border-radius:7px; padding:9px 20px; margin-right:6px; font-weight:600; }
+        QTabBar::tab:selected { background:#2563eb; color:white; }
+        QTabBar::tab:!selected:hover { background:#e7edf7; color:#1e40af; }
         QLabel#label_8, QLabel#label_18, QLabel#label_7, QLabel#label_5,
         QLabel#label_10, QLabel#label_9, QLabel#label_wh_history,
         QLabel#label_wh_plan_title, QLabel#label_wh_current_title,
         QLabel#label_wh_scan_title, QLabel#label_wh_box_title, QLabel#label_wh_add_box {
-            color:#17365d; font-size:17px; font-weight:700; padding:4px 2px;
+            color:#1e293b; font-size:15px; font-weight:700; padding:3px 2px 7px 2px;
         }
-        QScrollArea {
-            background:#f7f9fc; border:1px solid #b8c4d1; border-radius:7px;
-        }
+        QScrollArea { background:#f7f9fc; border:1px solid #e2e8f0; border-radius:10px; }
         QScrollArea > QWidget > QWidget { background:#f7f9fc; }
-        QScrollBar:vertical { width:16px; background:#e3e9ef; margin:0; }
-        QScrollBar::handle:vertical { background:#8fa4b8; min-height:42px; border-radius:7px; margin:2px; }
+        QScrollBar:vertical { width:10px; background:transparent; margin:2px; }
+        QScrollBar::handle:vertical { background:#c3cedd; min-height:36px; border-radius:3px; }
+        QScrollBar::handle:vertical:hover { background:#94a3b8; }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
-        QTextEdit, QLineEdit {
-            background:#ffffff; border:2px solid #9fb1c3; border-radius:7px;
-            padding:8px; selection-background-color:#1976d2;
-            font-family:"Microsoft YaHei UI"; font-size:17px;
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:none; }
+        QScrollBar:horizontal { height:9px; background:transparent; }
+        QScrollBar::handle:horizontal { background:#c3cedd; min-width:36px; border-radius:3px; }
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }
+        QTextEdit, QLineEdit, QDoubleSpinBox, QComboBox {
+            background:white; border:1px solid #cfd9e6; border-radius:7px; padding:8px;
+            selection-background-color:#2563eb; font-size:14px;
         }
-        QTextEdit:focus, QLineEdit:focus { border-color:#1976d2; }
-        QTextEdit#textEdit, QTextEdit#textEdit_wh_scan {
-            font-size:24px; font-weight:700; color:#17365d; min-height:68px;
+        QTextEdit:focus, QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color:#2563eb; }
+        QTextEdit:disabled, QDoubleSpinBox:disabled, QComboBox:disabled { color:#94a3b8; background:#f4f6f9; border-color:#e2e8f0; }
+        QTextEdit#textEdit, QTextEdit#textEdit_wh_scan { font-size:21px; font-weight:600; color:#1e40af; }
+        QTextEdit#textEdit_2 { background:#eff6ff; border:1px solid #c7dcfc; color:#1d4ed8; font-size:36px; font-weight:700; }
+        QTextEdit#textEdit_wh_box { background:#eff6ff; border:1px solid #c7dcfc; color:#1d4ed8; font-size:16px; font-weight:600; }
+        QLabel#label_6 { background:white; border:1px solid #dce5ef; border-radius:10px; color:#24446d; font-size:26px; font-weight:700; padding:16px; min-height:92px; }
+        QLabel#label_wh_current { background:white; border:1px solid #c7dcfc; border-radius:12px; color:#1e40af; font-size:24px; font-weight:700; padding:16px; min-height:160px; }
+        QPushButton { background:white; color:#405672; border:1px solid #d9e2ed; border-radius:7px; padding:7px 10px; min-height:24px; font-size:13px; font-weight:600; }
+        QPushButton:hover { background:#f0f5ff; border-color:#aac4ed; color:#1d4ed8; }
+        QPushButton:pressed { background:#e3edff; }
+        QPushButton:disabled { background:#f1f5f9; color:#a3afbf; border-color:#e2e8f0; }
+        QPushButton[compactAction="true"] { font-size:12px; padding:6px 4px; min-height:25px; }
+        QPushButton#pushButton_5, QPushButton#pushButton_6, QPushButton#pushButton_wh_create, QPushButton#pushButton_wh_export_list {
+            background:#2563eb; color:white; border-color:#2563eb;
         }
-        QTextEdit#textEdit_2 {
-            background:#e8f2ff; border:2px solid #1976d2; color:#0d47a1;
-            font-size:40px; font-weight:800;
-        }
-        QTextEdit#textEdit_wh_box {
-            background:#e8f2ff; border:2px solid #1976d2; color:#0d47a1;
-            font-size:18px; font-weight:800;
-        }
-        QLabel#label_6 {
-            background:#ffffff; border:2px solid #70a6d8; border-radius:8px;
-            color:#0d47a1; font-size:30px; font-weight:800; padding:14px;
-            min-height:92px;
-        }
-        QLabel#label_wh_current {
-            background:#ffffff; border:3px solid #1976d2; border-radius:8px;
-            color:#0d47a1; font-size:24px; font-weight:800; padding:12px;
-            min-height:160px;
-        }
-        QPushButton {
-            background:#ffffff; color:#174a7c; border:1px solid #8ca6bf;
-            border-radius:6px; padding:8px 12px; min-height:24px;
-            font-family:"Microsoft YaHei UI"; font-size:14px; font-weight:600;
-        }
-        QPushButton:hover { background:#e7f1fb; border-color:#1976d2; }
-        QPushButton:pressed { background:#d4e7f8; }
-        QWidget#tab_2 QPushButton { padding:5px 8px; min-height:22px; }
-        QPushButton#pushButton_5, QPushButton#pushButton_6,
-        QPushButton#pushButton_wh_create, QPushButton#pushButton_wh_export_list {
-            background:#1565c0; color:white; border-color:#0d47a1; font-size:16px;
-        }
-        QPushButton#pushButton_5:hover, QPushButton#pushButton_6:hover,
-        QPushButton#pushButton_wh_create:hover, QPushButton#pushButton_wh_export_list:hover { background:#0d57aa; }
-        QPushButton#pushButton_3, QPushButton#pushButton_4,
-        QPushButton#pushButton_wh_prev, QPushButton#pushButton_wh_next {
-            background:#e8f2ff; color:#0d47a1; border-color:#70a6d8;
-        }
-        QWidget#warehouseModePanel {
-            background:#ffffff; border:1px solid #9fb1c3; border-radius:7px;
-        }
-        QLabel#modeStatusLabel { color:#334e68; font-size:15px; font-weight:600; border:none; padding:6px; }
-        QPushButton#completeBoxButton {
-            background:#16833a; color:white; border-color:#116a2f; font-size:16px; min-height:40px;
-        }
-        QPushButton#completeBoxButton:disabled { background:#aab7c4; color:#eef2f6; }
-        QPushButton#pushButton_clear_data, QPushButton#pushButton_wh_clear_data {
-            background:#fff4f2; color:#b42318; border:1px solid #e09a92; font-weight:700;
-        }
-        QPushButton#pushButton_clear_data:hover, QPushButton#pushButton_wh_clear_data:hover {
-            background:#ffe2df; border-color:#d92d20;
-        }
-        QLabel#label_12, QLabel#label_wh_index_title { color:#5f6f7f; font-size:13px; }
-        QLabel#label_13, QLabel#label_wh_index_count { color:#16833a; font-size:18px; font-weight:800; }
-        QLabel#label_11, QLabel#label_wh_version { color:#718096; font-size:12px; padding-top:6px; }
+        QPushButton#pushButton_5:hover, QPushButton#pushButton_6:hover, QPushButton#pushButton_wh_create:hover, QPushButton#pushButton_wh_export_list:hover { background:#1d4ed8; }
+        QPushButton#pushButton_wh_create:disabled { background:#dce6f6; color:#8d9fba; border-color:#dce6f6; }
+        QPushButton#pushButton_3, QPushButton#pushButton_4 { background:#f1f5fc; border:none; color:#526d92; }
+        QWidget#operationPanel { background:white; border:1px solid #e2e8f0; border-radius:11px; }
+        QLabel#sectionCaption { color:#94a3b8; font-size:12px; padding:8px 0 2px 0; }
+        QWidget#warehouseModePanel { background:transparent; border:none; }
+        QLabel#modeStatusLabel { color:#52647c; font-size:13px; font-weight:500; padding:0; }
+        QPushButton#completeBoxButton, QPushButton#sealBoxButton { background:#059669; color:white; border:1px solid #059669; min-height:28px; }
+        QPushButton#completeBoxButton:hover, QPushButton#sealBoxButton:hover { background:#047857; border-color:#047857; }
+        QPushButton#completeBoxButton:disabled, QPushButton#sealBoxButton:disabled { background:#edf1f6; color:#9aa8b8; border-color:#e2e8f0; }
+        QPushButton#pushButton_clear_data, QPushButton#pushButton_wh_clear_data { color:#dc5662; background:#fff8f8; border-color:#f4d9de; font-size:12px; }
+        QPushButton#pushButton_clear_data:hover, QPushButton#pushButton_wh_clear_data:hover { color:#be123c; background:#fff1f2; }
+        QLabel#label_12, QLabel#label_wh_index_title { color:#94a3b8; font-size:11px; padding-top:4px; }
+        QLabel#label_13, QLabel#label_wh_index_count { color:#059669; font-size:15px; font-weight:700; }
+        QLabel#label_11, QLabel#label_wh_version { color:#a4afbf; font-size:11px; padding-top:4px; }
+        QWidget#sealBoxPanel { background:white; border:1px solid #dce5ef; border-radius:11px; }
+        QLabel#sealBoxTitle { color:#1e293b; font-size:19px; font-weight:700; }
+        QLabel#sealBoxStatus { color:#52647c; font-size:15px; }
+        QLabel#sealBoxMessage { color:#8a99ac; font-size:11px; }
+        QLabel#sealWeightLabel, QLabel#sealSizeLabel { color:#52647c; font-size:15px; }
+        QDoubleSpinBox#sealWeightInput, QComboBox#sealSizeCombo { min-height:28px; font-size:18px; }
+        QComboBox::drop-down { border:none; width:23px; }
     )"));
 
     ui->textEdit->setMinimumHeight(86);
+    ui->textEdit->setMaximumHeight(130);
     ui->textEdit_wh_scan->setMinimumHeight(86);
     ui->textEdit_wh_scan->setMaximumHeight(100);
-    ui->lineEdit->setMinimumHeight(44);
+    ui->lineEdit->setMinimumHeight(38);
     ui->lineEdit_wh_box->setMinimumHeight(44);
-    ui->textEdit_2->setMinimumHeight(100);
+    ui->textEdit_2->setFixedHeight(112);
     ui->textEdit_wh_box->setFixedHeight(168);
     ui->modeStatusLabel->setMinimumHeight(72);
     ui->scrollArea_wh_history->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -552,6 +695,9 @@ void MainWindow::setPackingMode(int index)
     }
     // Empty box numbers can be safely discarded when changing workflows.
     boxes.clear();
+    sealedBoxes.clear();
+    reopenedBoxes.clear();
+    sealEditingBox.clear();
     currentBoxIndex = -1;
     warehouseGroups.clear();
     expandedWarehouseGroups.clear();
@@ -588,6 +734,8 @@ const MainWindow::WarehouseGroup *MainWindow::warehouseGroupForBox(const QString
 
 MainWindow::WarehouseGroup *MainWindow::openWarehouseGroup()
 {
+    if (auto *current = warehouseGroupForBox(boxes.value(currentBoxIndex)); current && !current->completed)
+        return current;
     for (int i = warehouseGroups.size() - 1; i >= 0; --i) {
         if (!warehouseGroups[i].completed)
             return &warehouseGroups[i];
@@ -597,6 +745,8 @@ MainWindow::WarehouseGroup *MainWindow::openWarehouseGroup()
 
 const MainWindow::WarehouseGroup *MainWindow::openWarehouseGroup() const
 {
+    if (const auto *current = warehouseGroupForBox(boxes.value(currentBoxIndex)); current && !current->completed)
+        return current;
     for (int i = warehouseGroups.size() - 1; i >= 0; --i) {
         if (!warehouseGroups.at(i).completed)
             return &warehouseGroups.at(i);
@@ -618,6 +768,17 @@ bool MainWindow::warehouseGroupComplete(const WarehouseGroup &group) const
 {
     return group.completed && group.boxIds.size() == 5
         && warehouseMismatchText(group).isEmpty();
+}
+
+bool MainWindow::warehouseGroupSealed(const WarehouseGroup &group) const
+{
+    if (group.boxIds.size() != 5)
+        return false;
+    for (const QString &box : group.boxIds) {
+        if (!sealedBoxes.contains(box))
+            return false;
+    }
+    return true;
 }
 
 bool MainWindow::isWarehouseBoxLocked(const QString &box) const
@@ -715,12 +876,30 @@ void MainWindow::updateModeUi()
     }
 
     const bool warehouse = packingMode == PackingMode::Warehouse;
+    const QString currentBox = boxes.value(currentBoxIndex);
+    for (QWidget *card : findChildren<QWidget *>(QStringLiteral("boxCard"))) {
+        const bool current = card->property("boxNumber").toString() == currentBox;
+        if (card->property("current").toBool() == current)
+            continue;
+        card->setProperty("current", current);
+        card->style()->unpolish(card);
+        card->style()->polish(card);
+        card->update();
+    }
+    if (auto *summary = findChild<QLabel *>(QStringLiteral("workspaceSummary"))) {
+        summary->setText(warehouse
+            ? QStringLiteral("%1 组  ·  %2 箱  ·  %3 件").arg(warehouseGroups.size()).arg(boxes.size()).arg(records.size())
+            : QStringLiteral("%1 箱  ·  %2 件  ·  %3 箱已封箱").arg(boxes.size()).arg(records.size()).arg(sealedBoxes.size()));
+    }
     setWindowTitle(warehouse
         ? QStringLiteral("扫码入库 - 分仓模式（五箱轮转）")
         : QStringLiteral("扫码入库 - 散货模式"));
 
-    if (!warehouse)
+    if (!warehouse) {
+        if (ui->label_6->text().isEmpty()) ui->label_6->setText(QStringLiteral("等待扫描商品"));
+        updateSealUi();
         return;
+    }
 
     const WarehouseGroup *open = openWarehouseGroup();
     const bool ready = open && open->boxIds.size() == 5;
@@ -735,7 +914,7 @@ void MainWindow::updateModeUi()
         group = &warehouseGroups.last();
     if (!group) {
         ui->modeStatusLabel->setText(QStringLiteral("尚未创建分仓组\n点击“创建一组”，一次准备5个箱子。"));
-        ui->completeBoxButton->setText(QStringLiteral("完成本组并校验五箱"));
+        ui->completeBoxButton->setText(QStringLiteral("校验五箱并填写封箱信息"));
         ui->completeBoxButton->setEnabled(false);
         ui->textEdit_wh_box->clear();
         ui->label_wh_current->setText(QStringLiteral("先创建一组，再开始扫码\n每组固定5个箱子"));
@@ -759,7 +938,9 @@ void MainWindow::updateModeUi()
     }
     QString status = QStringLiteral("第 %1 组 · %2\n%3 / 5 箱 · 本组已装 %4 件")
         .arg(group->number)
-        .arg(group->completed ? QStringLiteral("整组已完成") : QStringLiteral("装箱中"))
+        .arg(group->completed
+            ? (warehouseGroupSealed(*group) ? QStringLiteral("整组已封箱") : QStringLiteral("校验通过 · 待补录箱重"))
+            : QStringLiteral("装箱中"))
         .arg(group->boxIds.size()).arg(total);
     if (!group->boxIds.isEmpty()) {
         QStringList boxMap;
@@ -786,7 +967,7 @@ void MainWindow::updateModeUi()
         ui->label_wh_current->setText(group->completed
             ? QStringLiteral("第 %1 组已完成\n五箱商品与数量一致").arg(group->number)
             : QStringLiteral("第 %1 组 · 请扫描商品").arg(group->number));
-    ui->completeBoxButton->setText(QStringLiteral("完成本组并校验五箱"));
+    ui->completeBoxButton->setText(QStringLiteral("校验五箱并填写封箱信息"));
     ui->completeBoxButton->setEnabled(group->boxIds.size() == 5 && !group->completed && total > 0);
 }
 
@@ -827,20 +1008,261 @@ void MainWindow::completeWarehouseGroup()
         return;
     }
 
-    group->completed = true;
+    if (!enterWarehouseSealInfo(*group))
+        return;
     expandedWarehouseGroups.remove(group->number);
     collapsedWarehouseGroups.remove(group->number);
     rebuildHistory();
     ui->label_wh_current->setText(QStringLiteral(
         "<div align='center'><span style='font-size:38px;font-weight:900;color:#16833a;'>"
-        "第 %1 组已完成</span><br><span style='font-size:22px;'>五个箱子的SKU与数量完全一致</span></div>")
+        "第 %1 组已封箱</span><br><span style='font-size:22px;'>五箱校验通过，重量与箱规已保存</span></div>")
         .arg(group->number));
     QMessageBox::information(this, QStringLiteral("分仓组已完成"),
-        QStringLiteral("第 %1 组的5个箱子，SKU与数量已经完全一致。")
+        QStringLiteral("第 %1 组的5个箱子已完成校验和封箱，重量与箱规已保存。")
             .arg(group->number));
+    if (const WarehouseGroup *remaining = openWarehouseGroup())
+        ui->label_wh_current->setText(QStringLiteral("第 %1 组 · 继续装箱").arg(remaining->number));
     updateModeUi();
-    saveSessionState();
-    ui->pushButton_wh_create->setFocus();
+    focusPackingInput();
+}
+
+void MainWindow::activateWarehouseGroup(int number)
+{
+    if (packingMode != PackingMode::Warehouse)
+        return;
+    auto group = std::find_if(warehouseGroups.begin(), warehouseGroups.end(),
+                              [number](const WarehouseGroup &candidate) { return candidate.number == number; });
+    if (group == warehouseGroups.end() || group->boxIds.isEmpty())
+        return;
+    const int targetBoxIndex = boxes.indexOf(group->boxIds.first());
+    if (targetBoxIndex < 0)
+        return;
+
+    const bool wasCompleted = group->completed;
+    const int previousIndex = currentBoxIndex;
+    const auto previousSeals = sealedBoxes;
+    const auto previousReopened = reopenedBoxes;
+    if (wasCompleted) {
+        group->completed = false;
+        for (const QString &box : std::as_const(group->boxIds)) {
+            if (sealedBoxes.contains(box))
+                reopenedBoxes.insert(box, sealedBoxes.take(box));
+        }
+    }
+    currentBoxIndex = targetBoxIndex;
+    if (!saveSessionState()) {
+        group->completed = wasCompleted;
+        sealedBoxes = previousSeals;
+        reopenedBoxes = previousReopened;
+        currentBoxIndex = previousIndex;
+        QMessageBox::warning(this, QStringLiteral("保存失败"),
+            QStringLiteral("无法保存分仓组状态。请检查保存目录后重试。"));
+        return;
+    }
+
+    expandedWarehouseGroups.insert(number);
+    collapsedWarehouseGroups.remove(number);
+    ui->textEdit_wh_scan->clear();
+    ui->label_wh_current->setText(wasCompleted
+        ? QStringLiteral("第 %1 组已开箱\n可调整商品，再校验五箱并封箱").arg(number)
+        : QStringLiteral("第 %1 组 · 继续装箱").arg(number));
+    rebuildHistory();
+    updateModeUi();
+    focusPackingInput();
+}
+
+bool MainWindow::enterWarehouseSealInfo(WarehouseGroup &group)
+{
+    if (group.boxIds.size() != 5 || !warehouseMismatchText(group).isEmpty())
+        return false;
+
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("warehouseSealDialog"));
+    dialog.setWindowTitle(QStringLiteral("第 %1 组 · 五箱称重封箱").arg(group.number));
+    dialog.resize(780, 640);
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(20, 20, 20, 20);
+    layout->setSpacing(12);
+    auto *title = new QLabel(QStringLiteral("第 %1 组 · 五箱校验已通过").arg(group.number), &dialog);
+    title->setObjectName(QStringLiteral("warehouseSealTitle"));
+    layout->addWidget(title);
+    auto *hint = new QLabel(QStringLiteral("请填写5箱的重量和箱规。第1箱会自动带入其余4箱；单独调整过的箱子会保留调整值。"), &dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto *scroll = new QScrollArea(&dialog);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *body = new QWidget(scroll);
+    auto *grid = new QGridLayout(body);
+    grid->setContentsMargins(12, 12, 12, 12);
+    grid->setHorizontalSpacing(12);
+    grid->setVerticalSpacing(12);
+    const QStringList headings = {QStringLiteral("箱位"), QStringLiteral("箱号"),
+        QStringLiteral("箱重（kg）"), QStringLiteral("箱规（cm）")};
+    for (int column = 0; column < headings.size(); ++column) {
+        auto *heading = new QLabel(headings.at(column), body);
+        heading->setObjectName(QStringLiteral("warehouseSealColumnTitle"));
+        grid->addWidget(heading, 0, column);
+    }
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(2, 2);
+    grid->setColumnStretch(3, 2);
+    QVector<QDoubleSpinBox *> weights;
+    QVector<QComboBox *> sizes;
+    QVector<bool> customWeights(5, false), customSizes(5, false);
+    for (int slot = 0; slot < 5; ++slot) {
+        const QString box = group.boxIds.at(slot);
+        auto *position = new QLabel(QStringLiteral("%1号位").arg(slot + 1), body);
+        grid->addWidget(position, slot + 1, 0);
+        auto *boxLabel = new QLabel(box, body);
+        boxLabel->setTextFormat(Qt::PlainText);
+        boxLabel->setWordWrap(true);
+        boxLabel->setMinimumWidth(0);
+        boxLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        grid->addWidget(boxLabel, slot + 1, 1);
+        auto *weight = new QDoubleSpinBox(body);
+        weight->setObjectName(QStringLiteral("warehouseSealWeight%1").arg(slot + 1));
+        weight->setRange(0, 100000);
+        weight->setDecimals(3);
+        weight->setSuffix(QStringLiteral(" kg"));
+        weight->setSpecialValueText(QStringLiteral("输入箱重"));
+        weight->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        weight->setKeyboardTracking(slot == 0);
+        new SelectWeightOnEntryFilter(weight);
+        grid->addWidget(weight, slot + 1, 2);
+        weights.append(weight);
+        auto *size = new QComboBox(body);
+        size->setObjectName(QStringLiteral("warehouseSealSize%1").arg(slot + 1));
+        size->addItems({QStringLiteral("40x40x60"), QStringLiteral("30x40x60")});
+        size->setPlaceholderText(QStringLiteral("请选择箱规"));
+        size->setCurrentIndex(-1);
+        grid->addWidget(size, slot + 1, 3);
+        sizes.append(size);
+        if (reopenedBoxes.contains(box) || sealedBoxes.contains(box)) {
+            const BoxSealInfo info = reopenedBoxes.value(box, sealedBoxes.value(box));
+            weight->setValue(info.weightKg);
+            size->setCurrentIndex(size->findText(info.dimensions));
+            customWeights[slot] = customSizes[slot] = true;
+        }
+    }
+    scroll->setWidget(body);
+    layout->addWidget(scroll, 1);
+    auto *copyFirst = new QPushButton(QStringLiteral("将第1箱重量和箱规应用到其余4箱"), &dialog);
+    copyFirst->setObjectName(QStringLiteral("warehouseSealCopyFirst"));
+    copyFirst->setAutoDefault(false);
+    layout->addWidget(copyFirst, 0, Qt::AlignLeft);
+    for (int slot = 1; slot < 5; ++slot) {
+        connect(weights.at(slot), &QDoubleSpinBox::valueChanged, &dialog,
+                [&, slot] { customWeights[slot] = true; });
+        connect(sizes.at(slot), &QComboBox::currentIndexChanged, &dialog,
+                [&, slot] { customSizes[slot] = true; });
+    }
+    connect(weights.first(), &QDoubleSpinBox::valueChanged, &dialog, [&](double value) {
+        for (int slot = 1; slot < 5; ++slot) {
+            if (!customWeights.at(slot)) {
+                QSignalBlocker blocker(weights.at(slot));
+                weights.at(slot)->setValue(value);
+            }
+        }
+    });
+    connect(sizes.first(), &QComboBox::currentIndexChanged, &dialog, [&](int index) {
+        for (int slot = 1; slot < 5; ++slot) {
+            if (!customSizes.at(slot)) {
+                QSignalBlocker blocker(sizes.at(slot));
+                sizes.at(slot)->setCurrentIndex(index);
+            }
+        }
+    });
+    connect(copyFirst, &QPushButton::clicked, &dialog, [&] {
+        weights.first()->interpretText();
+        for (int slot = 1; slot < 5; ++slot) {
+            QSignalBlocker weightBlocker(weights.at(slot)), sizeBlocker(sizes.at(slot));
+            weights.at(slot)->setValue(weights.first()->value());
+            sizes.at(slot)->setCurrentIndex(sizes.first()->currentIndex());
+            customWeights[slot] = customSizes[slot] = false;
+        }
+    });
+
+    auto *error = new QLabel(&dialog);
+    error->setObjectName(QStringLiteral("warehouseSealError"));
+    error->setWordWrap(true);
+    error->setMinimumHeight(24);
+    layout->addWidget(error);
+    for (int slot = 0; slot < 5; ++slot) {
+        connect(weights.at(slot), &QDoubleSpinBox::valueChanged, error, &QLabel::clear);
+        connect(sizes.at(slot), &QComboBox::currentIndexChanged, error, &QLabel::clear);
+    }
+    auto *buttons = new QHBoxLayout;
+    buttons->addStretch();
+    auto *cancel = new QPushButton(QStringLiteral("返回调整"), &dialog);
+    cancel->setObjectName(QStringLiteral("warehouseSealCancel"));
+    cancel->setAutoDefault(false);
+    buttons->addWidget(cancel);
+    auto *confirm = new QPushButton(QStringLiteral("保存并封箱（5箱）"), &dialog);
+    confirm->setObjectName(QStringLiteral("warehouseSealConfirm"));
+    confirm->setAutoDefault(false);
+    buttons->addWidget(confirm);
+    layout->addLayout(buttons);
+    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(confirm, &QPushButton::clicked, &dialog, [&] {
+        QHash<QString, BoxSealInfo> groupSeals;
+        const QDateTime sealedAt = QDateTime::currentDateTime();
+        for (int slot = 0; slot < 5; ++slot) {
+            QDoubleSpinBox *weight = weights.at(slot);
+            if (!weight->hasAcceptableInput()) {
+                error->setText(QStringLiteral("请填写第 %1 箱的有效重量。").arg(slot + 1));
+                weight->setFocus();
+                return;
+            }
+            weight->interpretText();
+            if (!std::isfinite(weight->value()) || weight->value() <= 0 || weight->value() > 100000) {
+                error->setText(QStringLiteral("第 %1 箱重量必须大于0 kg。").arg(slot + 1));
+                weight->setFocus();
+                return;
+            }
+            if (sizes.at(slot)->currentIndex() < 0) {
+                error->setText(QStringLiteral("请选择第 %1 箱的箱规。").arg(slot + 1));
+                sizes.at(slot)->setFocus();
+                return;
+            }
+            groupSeals.insert(group.boxIds.at(slot), {weight->value(), sizes.at(slot)->currentText(), sealedAt});
+        }
+        const bool previousCompleted = group.completed;
+        const int previousBoxIndex = currentBoxIndex;
+        const auto previousSeals = sealedBoxes;
+        const auto previousReopened = reopenedBoxes;
+        group.completed = true;
+        for (auto it = groupSeals.cbegin(); it != groupSeals.cend(); ++it) {
+            sealedBoxes.insert(it.key(), it.value());
+            reopenedBoxes.remove(it.key());
+        }
+        if (!previousCompleted) {
+            if (const WarehouseGroup *remaining = std::as_const(*this).openWarehouseGroup()) {
+                const int nextIndex = boxes.indexOf(remaining->boxIds.value(0));
+                if (nextIndex >= 0)
+                    currentBoxIndex = nextIndex;
+            }
+        }
+        if (!saveSessionState()) {
+            group.completed = previousCompleted;
+            currentBoxIndex = previousBoxIndex;
+            sealedBoxes = previousSeals;
+            reopenedBoxes = previousReopened;
+            error->setText(QStringLiteral("保存失败，本组尚未封箱。请检查保存目录后重试，或返回调整。"));
+            return;
+        }
+        dialog.accept();
+    });
+    dialog.setStyleSheet(QStringLiteral(
+        "QDialog#warehouseSealDialog { background:#f3f6fb; }"
+        "QDialog#warehouseSealDialog QLabel { font-size:15px; color:#52647c; }"
+        "QDialog#warehouseSealDialog QLabel#warehouseSealTitle { color:#047857; font-size:22px; font-weight:700; }"
+        "QDialog#warehouseSealDialog QLabel#warehouseSealColumnTitle { color:#334155; font-size:16px; font-weight:700; }"
+        "QDialog#warehouseSealDialog QDoubleSpinBox, QDialog#warehouseSealDialog QComboBox { font-size:18px; min-height:28px; }"
+        "QDialog#warehouseSealDialog QLabel#warehouseSealError { color:#b42318; }"
+        "QPushButton#warehouseSealConfirm { background:#059669; border-color:#059669; color:white; }"));
+    return dialog.exec() == QDialog::Accepted;
 }
 
 void MainWindow::focusPackingInput()
@@ -850,6 +1272,9 @@ void MainWindow::focusPackingInput()
         ui->pushButton_wh_create->setFocus();
     else if (boxes.isEmpty())
         activeBoxInput()->setFocus();
+    else if (packingMode == PackingMode::Loose && currentBoxIndex >= 0
+             && sealedBoxes.contains(boxes.value(currentBoxIndex)))
+        ui->pushButton_4->setFocus();
     else
         activeScanInput()->setFocus();
 }
@@ -1021,6 +1446,171 @@ void MainWindow::createWarehouseGroup()
     ui->scrollArea_wh_history->verticalScrollBar()->setValue(0);
 }
 
+bool MainWindow::isBoxLocked(const QString &box) const
+{
+    return sealedBoxes.contains(box) || isWarehouseBoxLocked(box);
+}
+
+QString MainWindow::nextBoxNumber(const QString &box) const
+{
+    const auto match = QRegularExpression(QStringLiteral("^(.*?)([0-9]+)$")).match(box);
+    const QString prefix = match.hasMatch() ? match.captured(1) : box + QLatin1Char('-');
+    QString digits = match.hasMatch() ? match.captured(2) : QStringLiteral("0");
+    // Increment decimal text directly, preserving zero padding and avoiding integer overflow.
+    for (;;) {
+        int index = digits.size() - 1;
+        while (index >= 0 && digits.at(index) == QLatin1Char('9')) {
+            digits[index--] = QLatin1Char('0');
+        }
+        if (index < 0)
+            digits.prepend(QLatin1Char('1'));
+        else
+            digits[index] = QChar(digits.at(index).unicode() + 1);
+        const QString candidate = prefix + digits;
+        if (!boxes.contains(candidate))
+            return candidate;
+    }
+}
+
+void MainWindow::updateSealUi()
+{
+    const bool valid = currentBoxIndex >= 0 && currentBoxIndex < boxes.size();
+    const QString box = valid ? boxes.at(currentBoxIndex) : QString();
+    const bool sealed = sealedBoxes.contains(box);
+    const bool reopened = reopenedBoxes.contains(box);
+    if (sealEditingBox != box) {
+        sealEditingBox = box;
+        const BoxSealInfo info = sealed ? sealedBoxes.value(box) : reopenedBoxes.value(box);
+        ui->sealWeightInput->setValue(info.weightKg);
+        ui->sealSizeCombo->setCurrentIndex(ui->sealSizeCombo->findText(info.dimensions));
+        ui->sealBoxMessage->setStyleSheet(QString());
+        ui->sealBoxMessage->setText(reopened
+            ? QStringLiteral("已带入原重量和箱规，请核对后重新封箱。")
+            : QStringLiteral("封箱后锁定本箱商品，自动切换到下一箱。"));
+    }
+    ui->sealWeightInput->setEnabled(valid && !sealed);
+    ui->sealSizeCombo->setEnabled(valid && !sealed);
+    ui->sealBoxButton->setEnabled(valid && !sealed);
+    ui->textEdit->setEnabled(valid && !sealed);
+    ui->sealBoxButton->setText(sealed ? QStringLiteral("本箱已封箱")
+        : (reopened ? QStringLiteral("重新封箱") : QStringLiteral("封箱并创建下一箱")));
+    if (!valid) {
+        ui->sealBoxStatus->setText(QStringLiteral("请先在右侧创建箱号。"));
+        ui->sealBoxMessage->setStyleSheet(QString());
+        ui->sealBoxMessage->setText(QStringLiteral("封箱后锁定本箱商品，自动切换到下一箱。"));
+    } else if (sealed) {
+        const BoxSealInfo info = sealedBoxes.value(box);
+        ui->sealBoxStatus->setText(QStringLiteral("箱号 %1 · 已封箱\n%2 kg · %3 cm")
+            .arg(box, QString::number(info.weightKg, 'f', 3), info.dimensions));
+        ui->sealBoxMessage->setStyleSheet(QString());
+        ui->sealBoxMessage->setText(QStringLiteral("在左侧装箱明细中点击箱号旁的“开箱调整”。"));
+    } else {
+        int total = 0;
+        for (int count : countsForBox(box)) total += count;
+        ui->sealBoxStatus->setText(reopened
+            ? QStringLiteral("箱号 %1 · 已开箱 · 已装 %2 件").arg(box).arg(total)
+            : QStringLiteral("箱号 %1 · 已装 %2 件\n封箱后下一箱：%3")
+                .arg(box).arg(total).arg(nextBoxNumber(box)));
+    }
+}
+
+void MainWindow::reopenBox(const QString &box)
+{
+    const int targetIndex = boxes.indexOf(box);
+    if (packingMode != PackingMode::Loose || targetIndex < 0 || !sealedBoxes.contains(box))
+        return;
+
+    const int previousIndex = currentBoxIndex;
+    reopenedBoxes.insert(box, sealedBoxes.take(box));
+    currentBoxIndex = targetIndex;
+    if (!saveSessionState()) {
+        sealedBoxes.insert(box, reopenedBoxes.take(box));
+        currentBoxIndex = previousIndex;
+        ui->sealBoxMessage->setStyleSheet(QStringLiteral("color:#b42318; font-size:12px;"));
+        ui->sealBoxMessage->setText(QStringLiteral("箱号 %1 开箱保存失败，请检查保存目录后重试。").arg(box));
+        return;
+    }
+
+    sealEditingBox.clear();
+    ui->textEdit_2->setPlainText(box);
+    ui->textEdit_2->setAlignment(Qt::AlignCenter);
+    ui->textEdit->clear();
+    ui->label_6->clear();
+    rebuildHistory();
+    updateModeUi();
+    focusPackingInput();
+}
+
+void MainWindow::sealCurrentBox()
+{
+    if (packingMode != PackingMode::Loose)
+        return;
+    const auto error = [this](const QString &message) {
+        ui->sealBoxMessage->setStyleSheet(QStringLiteral("color:#b42318; font-size:12px;"));
+        ui->sealBoxMessage->setText(message);
+    };
+    if (currentBoxIndex < 0 || currentBoxIndex >= boxes.size()) {
+        error(QStringLiteral("请先创建箱号。"));
+        return;
+    }
+    const QString box = boxes.at(currentBoxIndex);
+    if (isBoxLocked(box)) {
+        error(QStringLiteral("本箱已锁定，不能重复封箱。"));
+        return;
+    }
+    if (countsForBox(box).isEmpty()) {
+        error(QStringLiteral("空箱不能封箱，请先扫描商品。"));
+        return;
+    }
+    if (!ui->sealWeightInput->hasAcceptableInput()) {
+        error(QStringLiteral("请输入有效的箱子重量。"));
+        return;
+    }
+    ui->sealWeightInput->interpretText();
+    const double weight = ui->sealWeightInput->value();
+    if (!std::isfinite(weight) || weight <= 0) {
+        error(QStringLiteral("请输入大于 0 的重量，单位为 kg。"));
+        ui->sealWeightInput->setFocus();
+        return;
+    }
+    if (ui->sealSizeCombo->currentIndex() < 0) {
+        error(QStringLiteral("请选择箱规：40x40x60 或 30x40x60 cm。"));
+        ui->sealSizeCombo->setFocus();
+        return;
+    }
+    const bool resealing = reopenedBoxes.contains(box);
+    const BoxSealInfo previousSeal = reopenedBoxes.take(box);
+    const QString nextBox = resealing ? box : nextBoxNumber(box);
+    const int previousIndex = currentBoxIndex;
+    sealedBoxes.insert(box, {weight, ui->sealSizeCombo->currentText(), QDateTime::currentDateTime()});
+    if (!resealing) {
+        boxes.append(nextBox);
+        currentBoxIndex = boxes.size() - 1;
+    }
+    if (!saveSessionState()) {
+        sealedBoxes.remove(box);
+        if (resealing) {
+            reopenedBoxes.insert(box, previousSeal);
+        } else {
+            boxes.removeLast();
+            currentBoxIndex = previousIndex;
+        }
+        error(QStringLiteral("封箱数据保存失败，请检查磁盘空间与权限后重试。本箱尚未封箱。"));
+        return;
+    }
+    ui->textEdit_2->setPlainText(nextBox);
+    ui->textEdit_2->setAlignment(Qt::AlignCenter);
+    ui->label_6->clear();
+    ui->textEdit->clear();
+    rebuildHistory();
+    updateModeUi();
+    ui->sealBoxMessage->setStyleSheet(QStringLiteral("color:#16833a; font-size:12px;"));
+    ui->sealBoxMessage->setText(resealing
+        ? QStringLiteral("箱号 %1 已重新封箱，重量和箱规已保存。").arg(box)
+        : QStringLiteral("箱号 %1 已封箱，已创建并切换到 %2。").arg(box, nextBox));
+    focusPackingInput();
+}
+
 void MainWindow::createBox()
 {
     if (packingMode == PackingMode::Warehouse) {
@@ -1029,7 +1619,6 @@ void MainWindow::createBox()
     }
     QLineEdit *boxInput = activeBoxInput();
     QTextEdit *boxDisplay = activeBoxDisplay();
-    QTextEdit *scanInput = activeScanInput();
     const QString boxText = boxInput->text().trimmed();
     if (boxText.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("提示"), QStringLiteral("请输入箱号。"));
@@ -1046,9 +1635,9 @@ void MainWindow::createBox()
     boxDisplay->setPlainText(box);
     boxDisplay->setAlignment(Qt::AlignCenter);
     boxInput->clear();
-    scanInput->setFocus();
     updateModeUi();
     saveSessionState();
+    focusPackingInput();
 }
 
 void MainWindow::switchBox(int offset)
@@ -1073,9 +1662,9 @@ void MainWindow::switchBox(int offset)
         activeBoxDisplay()->setPlainText(boxes.at(currentBoxIndex));
         activeBoxDisplay()->setAlignment(Qt::AlignCenter);
     }
-    focusPackingInput();
     updateModeUi();
     saveSessionState();
+    focusPackingInput();
 }
 
 void MainWindow::processScanInput()
@@ -1133,6 +1722,11 @@ void MainWindow::processScanInput()
         warehouseSlot = targetSlot + 1;
         targetBox = warehouseGroup->boxIds.at(targetSlot);
         currentBoxIndex = boxes.indexOf(targetBox);
+    }
+    if (isBoxLocked(targetBox)) {
+        QMessageBox::warning(this, QStringLiteral("箱子已锁定"),
+            QStringLiteral("箱号 %1 已封箱或完成校验，不能继续扫码，请切换到未封箱的箱子。").arg(targetBox));
+        return;
     }
     const ProductIndexRecord product = productIndex.value(code);
     const QString displaySku = !product.msku.trimmed().isEmpty()
@@ -1199,6 +1793,7 @@ void MainWindow::rebuildHistory()
             empty->setStyleSheet(QStringLiteral("color:#718096; padding:28px 12px;"));
             targetLayout->insertWidget(0, empty);
         }
+        const WarehouseGroup *activeGroup = openWarehouseGroup();
         for (int index = warehouseGroups.size() - 1; index >= 0; --index) {
             const WarehouseGroup &group = warehouseGroups.at(index);
             auto *card = new QWidget(targetContents);
@@ -1210,7 +1805,8 @@ void MainWindow::rebuildHistory()
             layout->setSpacing(8);
             int total = 0;
             const bool complete = warehouseGroupComplete(group);
-            const QString state = complete ? QStringLiteral("已完成 · 已锁定")
+            const QString state = complete
+                ? (warehouseGroupSealed(group) ? QStringLiteral("已封箱 · 已锁定") : QStringLiteral("已校验 · 待补录箱重"))
                 : (group.boxIds.size() < 5 ? QStringLiteral("待补齐箱号") : QStringLiteral("装箱中"));
             auto *heading = new QLabel(QStringLiteral("第 %1 组  ·  %2").arg(group.number).arg(state), card);
             heading->setObjectName(QStringLiteral("warehouseGroupHeading"));
@@ -1225,11 +1821,14 @@ void MainWindow::rebuildHistory()
                 for (int count : countsForBox(box)) quantity += count;
                 total += quantity;
                 auto *position = new QLabel(QStringLiteral("%1号位").arg(slot + 1), card);
+                position->setObjectName(QStringLiteral("warehouseGroupPosition"));
                 auto *boxLabel = new QLabel(box.isEmpty() ? QStringLiteral("待填写") : box, card);
+                boxLabel->setObjectName(QStringLiteral("warehouseGroupBoxNumber"));
                 boxLabel->setTextFormat(Qt::PlainText);
                 boxLabel->setWordWrap(true);
                 boxLabel->setMinimumWidth(0);
                 auto *countLabel = new QLabel(QStringLiteral("%1 件").arg(quantity), card);
+                countLabel->setObjectName(QStringLiteral("warehouseGroupQuantity"));
                 countLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
                 summary->addWidget(position, slot, 0);
                 summary->addWidget(boxLabel, slot, 1);
@@ -1241,6 +1840,31 @@ void MainWindow::rebuildHistory()
                 .arg(group.boxIds.size()).arg(total), card);
             totals->setObjectName(QStringLiteral("warehouseGroupTotals"));
             layout->addWidget(totals);
+            if (complete && !warehouseGroupSealed(group)) {
+                auto *fillSeals = new QPushButton(QStringLiteral("补录5箱重量与箱规"), card);
+                fillSeals->setObjectName(QStringLiteral("warehouseGroupSealButton"));
+                layout->addWidget(fillSeals);
+                connect(fillSeals, &QPushButton::clicked, this, [this, number = group.number] {
+                    for (WarehouseGroup &existing : warehouseGroups) {
+                        if (existing.number != number)
+                            continue;
+                        if (enterWarehouseSealInfo(existing)) {
+                            rebuildHistory();
+                            updateModeUi();
+                        }
+                        return;
+                    }
+                });
+            }
+            if (complete || (!group.completed && !group.boxIds.isEmpty() && &group != activeGroup)) {
+                auto *activate = new QPushButton(complete ? QStringLiteral("整组开箱调整")
+                                                          : QStringLiteral("继续装箱"), card);
+                activate->setObjectName(complete ? QStringLiteral("reopenWarehouseGroupButton")
+                                                 : QStringLiteral("activateWarehouseGroupButton"));
+                layout->addWidget(activate);
+                connect(activate, &QPushButton::clicked, this,
+                        [this, number = group.number] { activateWarehouseGroup(number); });
+            }
             auto *toggle = new QPushButton(card);
             toggle->setObjectName(QStringLiteral("toggleGroupDetails"));
             toggle->setCheckable(true);
@@ -1276,11 +1900,12 @@ void MainWindow::rebuildHistory()
             });
             card->setStyleSheet(QStringLiteral(
                 "QWidget#warehouseGroupCard { background:white; border:1px solid %1; border-radius:10px; }"
-                "QLabel#warehouseGroupHeading { color:%2; font-size:18px; font-weight:800; border:none; }"
-                "QLabel#warehouseGroupTotals { color:#64748b; font-size:13px; padding:4px 0; }"
-                "QPushButton#toggleGroupDetails { background:#f1f5fa; border:none; font-size:13px; min-height:18px; }")
-                .arg(complete ? QStringLiteral("#a7d8b8") : QStringLiteral("#8cb7eb"),
-                     complete ? QStringLiteral("#16833a") : QStringLiteral("#1559a4")));
+                "QLabel#warehouseGroupHeading { color:%2; font-size:18px; font-weight:700; border:none; }"
+                "QLabel#warehouseGroupPosition, QLabel#warehouseGroupBoxNumber, QLabel#warehouseGroupQuantity { color:#52647c; font-size:16px; }"
+                "QLabel#warehouseGroupTotals { color:#52647c; font-size:16px; padding:4px 0; }"
+                "QPushButton#toggleGroupDetails { background:#f2f5fa; color:#64748b; border:none; font-size:12px; min-height:18px; }")
+                .arg(complete ? QStringLiteral("#c7e8da") : QStringLiteral("#d3def0"),
+                     complete ? QStringLiteral("#16833a") : QStringLiteral("#334155")));
             targetLayout->insertWidget(targetLayout->count() - 1, card);
             // Stable slot order includes empty boxes from the moment a group is created.
             for (const QString &box : group.boxIds) {
@@ -1289,6 +1914,13 @@ void MainWindow::rebuildHistory()
             }
         }
     } else {
+        if (records.isEmpty()) {
+            auto *empty = new QLabel(QStringLiteral("等待第一件商品\n\n创建箱号后，扫描商品 FNSKU。\n装箱记录将在这里显示。"), targetContents);
+            empty->setWordWrap(true);
+            empty->setAlignment(Qt::AlignCenter);
+            empty->setStyleSheet(QStringLiteral("color:#94a3b8; font-size:13px; padding:44px 12px;"));
+            targetLayout->insertWidget(0, empty);
+        }
         for (int i = records.size() - 1; i >= 0; --i) {
             if (!boxOrder.contains(records.at(i).box))
                 boxOrder.append(records.at(i).box);
@@ -1310,23 +1942,48 @@ void MainWindow::rebuildHistory()
         boxLayout->setContentsMargins(8, 7, 8, 7);
         boxLayout->setSpacing(5);
 
-        QString boxTitleText = QStringLiteral("箱号：%1    已装箱：%2 件").arg(box).arg(recordIndexes.size());
-        if (const WarehouseGroup *group = warehouseGroupForBox(box)) {
-            const int slot = group->boxIds.indexOf(box) + 1;
-            const QString state = group->completed
-                ? QStringLiteral("本组已锁定") : QStringLiteral("装箱中");
-            boxTitleText = QStringLiteral("%1号位 · 箱号 %2\n已装 %3 件 · %4")
-                .arg(slot).arg(box).arg(recordIndexes.size()).arg(state);
-        }
+        const bool locked = isBoxLocked(box);
+        boxCard->setAttribute(Qt::WA_StyledBackground, true);
+        boxCard->setProperty("locked", locked);
+        boxCard->setProperty("current", currentBoxIndex >= 0 && boxes.value(currentBoxIndex) == box);
+        QString boxTitleText = QStringLiteral("箱号 %1").arg(box);
+        if (const WarehouseGroup *group = warehouseGroupForBox(box))
+            boxTitleText = QStringLiteral("%1号位 · %2").arg(group->boxIds.indexOf(box) + 1).arg(box);
+        boxCard->setProperty("boxNumber", box);
+        auto *heading = new QHBoxLayout;
+        heading->setSpacing(8);
         auto *boxTitle = new QLabel(boxTitleText, boxCard);
         boxTitle->setTextFormat(Qt::PlainText);
         boxTitle->setWordWrap(true);
-        QFont titleFont = boxTitle->font();
-        titleFont.setBold(true);
-        titleFont.setPointSize(12);
-        boxTitle->setFont(titleFont);
-        boxTitle->setObjectName("boxTitle");
-        boxLayout->addWidget(boxTitle);
+        boxTitle->setMinimumWidth(0);
+        boxTitle->setObjectName(QStringLiteral("boxTitle"));
+        heading->addWidget(boxTitle, 1);
+        if (packingMode == PackingMode::Loose && sealedBoxes.contains(box)) {
+            auto *reopen = new QPushButton(QStringLiteral("开箱调整"), boxCard);
+            reopen->setObjectName(QStringLiteral("reopenBoxButton"));
+            reopen->setAccessibleName(QStringLiteral("开箱调整：箱号 %1").arg(box));
+            heading->addWidget(reopen, 0, Qt::AlignTop);
+            connect(reopen, &QPushButton::clicked, this,
+                    [this, box] { reopenBox(box); }, Qt::QueuedConnection);
+        }
+        auto *state = new QLabel(locked
+            ? (sealedBoxes.contains(box) ? QStringLiteral("已封箱") : QStringLiteral("已锁定"))
+            : QStringLiteral("装箱中"), boxCard);
+        state->setObjectName(QStringLiteral("boxStatePill"));
+        state->setProperty("locked", locked);
+        heading->addWidget(state, 0, Qt::AlignTop);
+        boxLayout->addLayout(heading);
+        QString metadata = QStringLiteral("已装 %1 件").arg(recordIndexes.size());
+        if (sealedBoxes.contains(box)) {
+            const BoxSealInfo info = sealedBoxes.value(box);
+            metadata += QStringLiteral("\n箱重 %1 kg\n箱规 %2 cm")
+                .arg(QString::number(info.weightKg, 'f', 3), info.dimensions);
+        }
+        auto *details = new QLabel(metadata, boxCard);
+        details->setObjectName(QStringLiteral("boxMetadata"));
+        details->setWordWrap(true);
+        details->setMinimumWidth(0);
+        boxLayout->addWidget(details);
 
         QStringList productOrder;
         QHash<QString, QVector<int>> groupedRecords;
@@ -1352,91 +2009,45 @@ void MainWindow::rebuildHistory()
                 ? indexedProduct.msku.trimmed()
                 : (!indexedProduct.sku.trimmed().isEmpty() ? indexedProduct.sku.trimmed() : record.sku);
             auto *row = new QWidget(boxCard);
-            row->setObjectName("scanRow");
+            row->setObjectName(QStringLiteral("scanRow"));
+            row->setAttribute(Qt::WA_StyledBackground, true);
             auto *rowLayout = new QVBoxLayout(row);
-            rowLayout->setContentsMargins(6, 4, 6, 4);
-            rowLayout->setSpacing(2);
-
+            rowLayout->setContentsMargins(9, 8, 9, 8);
+            rowLayout->setSpacing(5);
             auto *code = new QLabel(record.fnsku, row);
-            QFont codeFont = code->font();
-            codeFont.setBold(true);
-            code->setFont(codeFont);
             code->setObjectName(QStringLiteral("scanCode"));
+            code->setTextFormat(Qt::PlainText);
+            code->setMinimumWidth(0);
             rowLayout->addWidget(code);
-            rowLayout->addWidget(new QLabel(
-                QStringLiteral("SKU：%1").arg(record.sku.isEmpty()
-                    ? QStringLiteral("未找到") : record.sku), row));
-
-            auto *countLine = new QHBoxLayout;
-            countLine->addWidget(new QLabel(
-                QStringLiteral("数量：%1").arg(indexes.size()), row), 1);
+            auto *quantity = new QLabel(QStringLiteral("%1 件").arg(indexes.size()), row);
+            quantity->setObjectName(QStringLiteral("quantityLabel"));
+            auto *sku = new QLabel(QStringLiteral("SKU：%1")
+                .arg(displaySku.isEmpty() ? QStringLiteral("未匹配") : displaySku), row);
+            sku->setTextFormat(Qt::PlainText);
+            sku->setObjectName(QStringLiteral("scanSku"));
+            sku->setWordWrap(true);
+            sku->setMinimumWidth(0);
+            sku->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            sku->setToolTip(displaySku);
+            rowLayout->addWidget(sku);
+            auto *footer = new QHBoxLayout;
+            footer->setSpacing(6);
+            footer->addWidget(quantity, 0);
+            auto *time = new QLabel(record.scannedAt.toString(QStringLiteral("HH:mm:ss")), row);
+            time->setObjectName(QStringLiteral("scanTime"));
+            time->setToolTip(record.scannedAt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+            footer->addWidget(time, 1, Qt::AlignRight | Qt::AlignVCenter);
             auto *remove = new QPushButton(QStringLiteral("删除一个"), row);
-            remove->setMaximumWidth(85);
-            countLine->addWidget(remove);
-            countLine->insertStretch(0, 1);
-            if (auto *quantityLabel = qobject_cast<QLabel *>(countLine->itemAt(1)->widget())) {
-                quantityLabel->setText(QStringLiteral("数量：%1").arg(indexes.size()));
-                QFont quantityFont = quantityLabel->font();
-                quantityFont.setPointSize(20);
-                quantityFont.setBold(true);
-                quantityLabel->setFont(quantityFont);
-                quantityLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-                quantityLabel->setMinimumWidth(110);
-                quantityLabel->setObjectName(QStringLiteral("quantityLabel"));
-            }
-            remove->setMinimumHeight(36);
             remove->setObjectName(QStringLiteral("removeButton"));
-            rowLayout->addLayout(countLine);
-            rowLayout->addWidget(new QLabel(
-                record.scannedAt.toString("yyyy-MM-dd HH:mm:ss") + QStringLiteral("  时间戳"), row));
-
-            // Match the horizontalLayout_7 sample: information on the left,
-            // quantity and delete action in one compact row on the right.
-            QWidget *skuWidget = rowLayout->itemAt(1)->widget();
-            QWidget *timeWidget = rowLayout->itemAt(3)->widget();
-            if (auto *skuLabel = qobject_cast<QLabel *>(skuWidget))
-                skuLabel->setText(QStringLiteral("SKU：%1").arg(
-                    displaySku.isEmpty() ? QStringLiteral("未找到") : displaySku));
-            rowLayout->removeWidget(code);
-            rowLayout->removeWidget(skuWidget);
-            rowLayout->removeItem(countLine);
-            rowLayout->removeWidget(timeWidget);
-
-            QLayoutItem *leadingSpace = countLine->takeAt(0);
-            delete leadingSpace;
-            countLine->setStretch(0, 0);
-            countLine->setSpacing(8);
-
-            auto *informationLayout = new QVBoxLayout;
-            informationLayout->setContentsMargins(0, 0, 0, 0);
-            informationLayout->setSpacing(2);
-            informationLayout->addWidget(code);
-            informationLayout->addWidget(skuWidget);
-            informationLayout->addWidget(timeWidget);
-
-            auto *horizontalLayout = new QHBoxLayout;
-            horizontalLayout->setContentsMargins(0, 0, 0, 0);
-            horizontalLayout->setSpacing(10);
-            horizontalLayout->addLayout(informationLayout, 1);
-            horizontalLayout->addLayout(countLine, 0);
-            rowLayout->addLayout(horizontalLayout);
-
-            if (packingMode == PackingMode::Warehouse) {
-                remove->setText(QStringLiteral("−1"));
-                remove->setToolTip(QStringLiteral("从本箱删除一件此商品"));
-                remove->setMaximumWidth(46);
-                remove->setEnabled(!isWarehouseBoxLocked(box));
-                auto *quantity = qobject_cast<QLabel *>(countLine->itemAt(0)->widget());
-                quantity->setMinimumWidth(62);
-                quantity->setText(QStringLiteral("%1 件").arg(indexes.size()));
-                quantity->setStyleSheet(QStringLiteral("font-size:17px;"));
-                timeWidget->setStyleSheet(QStringLiteral("font-size:11px; color:#64748b;"));
-            }
+            remove->setToolTip(QStringLiteral("从本箱移除一件此商品"));
+            remove->setEnabled(!locked);
+            footer->addWidget(remove);
+            rowLayout->addLayout(footer);
             const QString recordBox = record.box;
             connect(remove, &QPushButton::clicked, this, [this, newestRecordIndex, recordBox] {
-                if (isWarehouseBoxLocked(recordBox)) {
+                if (isBoxLocked(recordBox)) {
                     QMessageBox::warning(this, QStringLiteral("箱子已锁定"),
-                        QStringLiteral("已完成校验的分仓箱不能直接删除商品。"));
+                        QStringLiteral("已封箱或完成校验的箱子不能删除商品。"));
                     return;
                 }
                 records.removeAt(newestRecordIndex);
@@ -1448,15 +2059,24 @@ void MainWindow::rebuildHistory()
             boxLayout->addWidget(row);
         }
 
-        boxCard->setStyleSheet(
-            "QWidget#boxCard { background:#f5f8fc; border:1px solid #9eafc2; border-radius:8px; }"
-            "QLabel#boxTitle { color:#0d4778; border:none; padding:3px 2px 7px 2px; font-size:17px; font-weight:800; }"
-            "QWidget#scanRow { background:#ffffff; border:1px solid #d5dee8; border-radius:6px; }"
-            "QWidget#scanRow QLabel, QWidget#scanRow QPushButton { border:none; }"
-            "QLabel#scanCode { color:#17365d; font-size:15px; font-weight:800; }"
-            "QLabel#quantityLabel { color:#0d47a1; font-size:20px; font-weight:900; }"
-            "QPushButton#removeButton { background:#fff4f2; color:#b42318; border:1px solid #efb4ae; border-radius:5px; padding:6px 10px; }"
-            "QPushButton#removeButton:hover { background:#ffe2df; border-color:#d92d20; }");
+        boxCard->setStyleSheet(QStringLiteral(
+            "QWidget#boxCard { background:white; border:1px solid #e0e7f0; border-radius:9px; }"
+            "QWidget#boxCard[current=\"true\"] { border-color:#9bbcf5; }"
+            "QLabel#boxTitle { color:#334155; font-size:22px; font-weight:700; border:none; }"
+            "QLabel#boxMetadata { color:#52647c; font-size:16px; padding-bottom:3px; }"
+            "QLabel#boxStatePill { color:#2563eb; background:#eff6ff; border:none; border-radius:5px; padding:3px 7px; font-size:12px; }"
+            "QLabel#boxStatePill[locked=\"true\"] { color:#047857; background:#ecfdf5; }"
+            "QPushButton#reopenBoxButton { background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; border-radius:5px; padding:3px 8px; font-size:13px; min-height:21px; }"
+            "QPushButton#reopenBoxButton:hover { background:#dbeafe; border-color:#93c5fd; }"
+            "QWidget#scanRow { background:#f7f9fc; border:none; border-radius:6px; }"
+            "QLabel#scanCode { color:#263b55; font-size:20px; font-weight:700; }"
+            "QLabel#scanSku { color:#52647c; font-size:17px; font-weight:600; }"
+            "QLabel#scanTime { color:#a1adbd; font-size:10px; }"
+            "QLabel#quantityLabel { color:#1d4ed8; background:#eaf1ff; border-radius:5px; padding:3px 8px; font-size:20px; font-weight:700; }"
+            "QPushButton#removeButton { background:#fff1f2; color:#d36777; border:none; border-radius:5px; padding:3px 9px; font-size:11px; min-height:18px; }"
+            "QPushButton#removeButton:hover { background:#ffe4e8; color:#be123c; }"
+            "QPushButton#removeButton:disabled { background:#e9edf3; color:#b2bcc9; }")
+        );
         if (boxTarget == targetLayout)
             targetLayout->insertWidget(targetLayout->count() - 1, boxCard);
         else
@@ -1467,6 +2087,11 @@ void MainWindow::rebuildHistory()
 void MainWindow::clearRecords()
 {
     records.clear();
+    sealedBoxes.clear();
+    reopenedBoxes.clear();
+    sealEditingBox.clear();
+    ui->sealWeightInput->setValue(0);
+    ui->sealSizeCombo->setCurrentIndex(-1);
     expandedWarehouseGroups.clear();
     collapsedWarehouseGroups.clear();
     ui->label_6->clear();
@@ -1507,13 +2132,38 @@ void MainWindow::confirmClearPackingData()
     focusPackingInput();
 }
 
-void MainWindow::saveSessionState()
+void MainWindow::confirmClearPackingPlan()
 {
-    if (restoringSession)
+    if (packingPlan.isEmpty())
         return;
 
+    const auto answer = QMessageBox::question(this, QStringLiteral("清除装箱计划"),
+        QStringLiteral("清除当前装箱计划？扫码记录、箱号和封箱信息会保留。"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes)
+        return;
+
+    QVector<PackingPlanItem> previousPlan;
+    previousPlan.swap(packingPlan);
+    if (!saveSessionState()) {
+        previousPlan.swap(packingPlan);
+        QMessageBox::warning(this, QStringLiteral("清除失败"),
+            QStringLiteral("无法保存清除结果，原装箱计划已保留。请检查保存目录后重试。"));
+        return;
+    }
+
+    rebuildPackingPlan();
+    activePackingPlanScrollArea()->verticalScrollBar()->setValue(0);
+    focusPackingInput();
+}
+
+bool MainWindow::saveSessionState()
+{
+    if (restoringSession)
+        return true;
+
     QJsonObject root;
-    root.insert(QStringLiteral("formatVersion"), 3);
+    root.insert(QStringLiteral("formatVersion"), 4);
     root.insert(QStringLiteral("packingMode"), static_cast<int>(packingMode));
     root.insert(QStringLiteral("savedAt"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
     root.insert(QStringLiteral("currentBoxIndex"), currentBoxIndex);
@@ -1559,13 +2209,27 @@ void MainWindow::saveSessionState()
         groupArray.append(value);
     }
     root.insert(QStringLiteral("warehouseGroups"), groupArray);
+    const auto serializeSeals = [](const QHash<QString, BoxSealInfo> &boxSeals) {
+        QJsonObject result;
+        for (auto it = boxSeals.cbegin(); it != boxSeals.cend(); ++it) {
+            QJsonObject info;
+            info.insert(QStringLiteral("weightKg"), it.value().weightKg);
+            info.insert(QStringLiteral("dimensions"), it.value().dimensions);
+            info.insert(QStringLiteral("sealedAt"), it.value().sealedAt.toString(Qt::ISODateWithMs));
+            result.insert(it.key(), info);
+        }
+        return result;
+    };
+    root.insert(QStringLiteral("sealedBoxes"), serializeSeals(sealedBoxes));
+    if (!reopenedBoxes.isEmpty())
+        root.insert(QStringLiteral("reopenedBoxes"), serializeSeals(reopenedBoxes));
 
     const QString path = QDir(dataDirectory()).filePath(QStringLiteral("packing_autosave.json"));
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly))
-        return;
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-    file.commit();
+        return false;
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    return file.write(data) == data.size() && file.commit();
 }
 
 void MainWindow::restoreSessionState()
@@ -1585,6 +2249,9 @@ void MainWindow::restoreSessionState()
     const int formatVersion = root.value(QStringLiteral("formatVersion")).toInt(1);
     boxes.clear();
     records.clear();
+    sealedBoxes.clear();
+    reopenedBoxes.clear();
+    sealEditingBox.clear();
     packingPlan.clear();
     warehouseGroups.clear();
     packingMode = static_cast<PackingMode>(root.value(QStringLiteral("packingMode")).toInt(0));
@@ -1679,6 +2346,41 @@ void MainWindow::restoreSessionState()
         }
     }
 
+    const auto restoreSeals = [this](const QJsonObject &seals) {
+        QHash<QString, BoxSealInfo> result;
+        for (auto it = seals.constBegin(); it != seals.constEnd(); ++it) {
+            const QJsonObject info = it.value().toObject();
+            const double weight = info.value(QStringLiteral("weightKg")).toDouble();
+            const QString dimensions = info.value(QStringLiteral("dimensions")).toString();
+            if (boxes.contains(it.key()) && std::isfinite(weight) && weight > 0 && weight <= 100000
+                && (dimensions == QLatin1String("40x40x60") || dimensions == QLatin1String("30x40x60"))) {
+                result.insert(it.key(), {weight, dimensions,
+                    QDateTime::fromString(info.value(QStringLiteral("sealedAt")).toString(), Qt::ISODateWithMs)});
+            }
+        }
+        return result;
+    };
+    sealedBoxes = restoreSeals(root.value(QStringLiteral("sealedBoxes")).toObject());
+    if (packingMode == PackingMode::Warehouse) {
+        for (WarehouseGroup &group : warehouseGroups) {
+            if (warehouseGroupSealed(group) && warehouseMismatchText(group).isEmpty()) {
+                group.completed = true;
+            } else {
+                // Legacy completed groups remain locked and can fill in all
+                // five seals together; incomplete seals must not lock one box.
+                for (const QString &box : group.boxIds)
+                    sealedBoxes.remove(box);
+            }
+        }
+    }
+    reopenedBoxes = restoreSeals(root.value(QStringLiteral("reopenedBoxes")).toObject());
+    for (auto it = reopenedBoxes.begin(); it != reopenedBoxes.end();) {
+        if (isBoxLocked(it.key()))
+            it = reopenedBoxes.erase(it);
+        else
+            ++it;
+    }
+
     currentBoxIndex = root.value(QStringLiteral("currentBoxIndex")).toInt(-1);
     if (boxes.isEmpty()) {
         currentBoxIndex = -1;
@@ -1704,6 +2406,10 @@ void MainWindow::restoreSessionState()
 
 void MainWindow::rebuildPackingPlan()
 {
+    const bool hasPlan = !packingPlan.isEmpty();
+    clearPackingPlanButton->setEnabled(hasPlan);
+    warehouseClearPackingPlanButton->setEnabled(hasPlan);
+
     QVBoxLayout *targetLayout = activePackingPlanLayout();
     QWidget *targetContents = activePackingPlanContents();
     if (!targetLayout || !targetContents)
@@ -1749,6 +2455,18 @@ void MainWindow::rebuildPackingPlan()
             return latestScanByFnsku.value(left) > latestScanByFnsku.value(right);
         });
 
+    if (!hasPlan) {
+        const bool hasScans = !unplannedFnskus.isEmpty();
+        auto *empty = new QLabel(hasScans
+            ? QStringLiteral("暂无装箱计划\n以下为已扫码商品")
+            : QStringLiteral("暂无装箱计划\n\n导入计划后，可查看每款商品\n的装箱进度和数量差异。"), targetContents);
+        empty->setAlignment(Qt::AlignCenter);
+        empty->setWordWrap(true);
+        empty->setStyleSheet(hasScans
+            ? QStringLiteral("color:#64748b; font-size:13px; padding:10px 4px;")
+            : QStringLiteral("color:#94a3b8; font-size:12px; padding:40px 10px;"));
+        targetLayout->insertWidget(0, empty);
+    }
     for (const QString &fnsku : std::as_const(unplannedFnskus)) {
         const ProductIndexRecord indexed = productIndex.value(fnsku);
         QString displaySku = !indexed.msku.trimmed().isEmpty()
@@ -1781,15 +2499,17 @@ void MainWindow::rebuildPackingPlan()
             .arg(fnsku).arg(scannedByFnsku.value(fnsku)), card);
         packed->setWordWrap(true);
         layout->addWidget(packed);
-        auto *warningLabel = new QLabel(QStringLiteral("未在装箱计划内"), card);
-        QFont warningFont = warningLabel->font();
-        warningFont.setBold(true);
-        warningLabel->setFont(warningFont);
-        warningLabel->setStyleSheet(QStringLiteral("color:#b42318;"));
-        layout->addWidget(warningLabel);
+        if (hasPlan) {
+            auto *warningLabel = new QLabel(QStringLiteral("未在装箱计划内"), card);
+            warningLabel->setStyleSheet(QStringLiteral("color:#c28a49; font-size:11px; font-weight:500;"));
+            layout->addWidget(warningLabel);
+        }
         card->setStyleSheet(QStringLiteral(
-            "QWidget#unplannedCard { background-color:#fde8e7; border:2px solid #d92d20; border-radius:5px; } "
-            "QWidget#unplannedCard QLabel { background-color:transparent; border:none; }"));
+            "QWidget#unplannedCard { %1 border-radius:8px; } "
+            "QWidget#unplannedCard QLabel { background-color:transparent; border:none; }")
+            .arg(hasPlan
+                ? QStringLiteral("background-color:#fff8f0; border:1px solid #f4ddc4; border-left:3px solid #edb36c;")
+                : QStringLiteral("background-color:white; border:1px solid #dce5ef;")));
         targetLayout->insertWidget(targetLayout->count() - 1, card);
     }
 
@@ -1824,10 +2544,10 @@ void MainWindow::rebuildPackingPlan()
             ? QStringLiteral("color:#16833a;") : QStringLiteral("color:#7a5b00;"));
         differenceLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
         layout->addWidget(differenceLabel);
-        const QString background = quantityMatches ? QStringLiteral("#ffffff") : QStringLiteral("#fff3b0");
-        const QString border = quantityMatches ? QStringLiteral("#d9dee7") : QStringLiteral("#e0b400");
+        const QString background = quantityMatches ? QStringLiteral("#ffffff") : QStringLiteral("#fffbeb");
+        const QString border = quantityMatches ? QStringLiteral("#d9dee7") : QStringLiteral("#f0dda1");
         card->setStyleSheet(QStringLiteral(
-            "QPushButton#planCard { text-align:left; background-color:%1; border:1px solid %2; border-radius:4px; } "
+            "QPushButton#planCard { text-align:left; background-color:%1; border:1px solid %2; border-radius:8px; } "
             "QPushButton#planCard:hover { border:2px solid #2878c8; } "
             "QPushButton#planCard:pressed { background-color:#e8f2ff; } "
             "QPushButton#planCard QLabel { background-color:transparent; border:none; }")
@@ -2120,7 +2840,9 @@ void MainWindow::exportUnifiedPackingList()
         for (const WarehouseGroup &group : std::as_const(warehouseGroups)) {
             const QString mismatch = warehouseMismatchText(group);
             if (!group.completed)
-                errors.append(QStringLiteral("第 %1 组尚未点击“完成本组并校验五箱”").arg(group.number));
+                errors.append(QStringLiteral("第 %1 组尚未完成五箱校验和封箱。").arg(group.number));
+            if (group.completed && !warehouseGroupSealed(group))
+                errors.append(QStringLiteral("第 %1 组尚未填写5箱重量与箱规，请在左侧组卡片补录。").arg(group.number));
             if (!mismatch.isEmpty())
                 errors.append(QStringLiteral("第 %1 组校验失败：\n%2")
                     .arg(group.number).arg(mismatch));
@@ -2182,7 +2904,8 @@ void MainWindow::exportUnifiedPackingList()
     outputRows.append({QStringLiteral("SKU"), QStringLiteral("计划数量"), QStringLiteral("FNSKU"),
         QStringLiteral("实际总数量"), QStringLiteral("装箱数量"), QStringLiteral("箱子编号"),
         QStringLiteral("时间戳"), QStringLiteral("差异数量"), QStringLiteral("装箱模式"),
-        QStringLiteral("分仓组信息")});
+        QStringLiteral("分仓组信息"), QStringLiteral("箱重(kg)"), QStringLiteral("箱规(cm)"),
+        QStringLiteral("封箱状态"), QStringLiteral("封箱时间")});
 
     QSet<QString> plannedFnskus;
     auto appendRow = [this, &outputRows](const QString &sku, int planned, const QString &fnsku,
@@ -2192,9 +2915,23 @@ void MainWindow::exportUnifiedPackingList()
         QStringList boxes;
         QString timestamp;
         QStringList groupInformation;
+        QStringList weights, dimensions, sealStates, sealTimes;
         if (summary) {
             boxes = summary->boxOrder;
             for (const QString &box : summary->boxOrder) {
+                if (sealedBoxes.contains(box)) {
+                    const BoxSealInfo info = sealedBoxes.value(box);
+                    weights.append(QString::number(info.weightKg, 'f', 3));
+                    dimensions.append(info.dimensions);
+                    sealStates.append(QStringLiteral("已封箱"));
+                    sealTimes.append(info.sealedAt.isValid()
+                        ? info.sealedAt.toString(Qt::ISODateWithMs) : QStringLiteral("-"));
+                } else {
+                    weights.append(QStringLiteral("-"));
+                    dimensions.append(QStringLiteral("-"));
+                    sealStates.append(QStringLiteral("未封箱"));
+                    sealTimes.append(QStringLiteral("-"));
+                }
                 const int count = summary->boxCounts.value(box);
                 counts.append(QString::number(count));
                 actualTotal += count;
@@ -2215,7 +2952,8 @@ void MainWindow::exportUnifiedPackingList()
         outputRows.append({sku, QString::number(planned), fnsku, QString::number(actualTotal),
             counts.join(' '), boxes.join(' '), timestamp, differenceText,
             packingMode == PackingMode::Warehouse ? QStringLiteral("分仓模式") : QStringLiteral("散货模式"),
-            groupInformation.join(' ')});
+            groupInformation.join(' '), weights.join(' '), dimensions.join(' '),
+            sealStates.join(' '), sealTimes.join(' ')});
     };
 
     // Planned rows are emitted first and in exactly the same order as the imported workbook.
@@ -2239,7 +2977,7 @@ void MainWindow::exportUnifiedPackingList()
     }
     clearRecords();
     QMessageBox::information(this, QStringLiteral("输出成功"),
-        QStringLiteral("装箱单已按计划原始行序保存，差异数量已写入最后一列。"));
+        QStringLiteral("装箱单已保存，包含计划差异、箱重、箱规和封箱状态。"));
 }
 
 void MainWindow::exportPackingList()
@@ -2371,12 +3109,18 @@ void MainWindow::loadPackingList()
     const int timeCol = column(QStringLiteral("时间戳"));
     const int modeCol = column(QStringLiteral("装箱模式"));
     const int groupInfoCol = column(QStringLiteral("分仓组信息"));
+    const int weightCol = column(QStringLiteral("箱重(kg)"));
+    const int dimensionsCol = column(QStringLiteral("箱规(cm)"));
+    const int sealStateCol = column(QStringLiteral("封箱状态"));
+    const int sealedAtCol = column(QStringLiteral("封箱时间"));
     if (fnskuCol < 0 || countCol < 0 || boxCol < 0) {
         QMessageBox::warning(this, QStringLiteral("格式错误"),
             QStringLiteral("必须包含 FNSKU、装箱数量、箱子编号三列；各列可以自由调整位置。"));
         return;
     }
 
+    QHash<QString, BoxSealInfo> loadedSeals;
+    QSet<QString> loadedUnsealedBoxes;
     QVector<ScanRecord> loadedRecords;
     QStringList loadedBoxes;
     QVector<PackingPlanItem> loadedPlan;
@@ -2456,6 +3200,68 @@ void MainWindow::loadPackingList()
             }
         }
         if (!valid) { invalidRows.append(QString::number(r + 1)); continue; }
+        if (sealStateCol >= 0) {
+            const auto tokens = [&cells](int column) {
+                return cells.value(column).simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            };
+            const QStringList states = tokens(sealStateCol);
+            const QStringList weights = tokens(weightCol);
+            const QStringList dimensions = tokens(dimensionsCol);
+            const QStringList times = tokens(sealedAtCol);
+            QString sealError;
+            if (states.size() != boxNumbers.size() || weights.size() != boxNumbers.size()
+                || dimensions.size() != boxNumbers.size()
+                || (sealedAtCol >= 0 && times.size() != boxNumbers.size())) {
+                sealError = QStringLiteral("封箱状态、重量、箱规与箱号的个数不对应");
+            } else {
+                for (int index = 0; index < boxNumbers.size(); ++index) {
+                    const QString box = boxNumbers.at(index);
+                    const QString state = states.at(index);
+                    if (state == QStringLiteral("未封箱")) {
+                        if (loadedSeals.contains(box) || weights.at(index) != QLatin1String("-")
+                            || dimensions.at(index) != QLatin1String("-")) {
+                            sealError = QStringLiteral("箱号 %1 的封箱状态或重量、箱规互相矛盾").arg(box);
+                            break;
+                        }
+                        loadedUnsealedBoxes.insert(box);
+                    } else if (state == QStringLiteral("已封箱")) {
+                        bool ok = false;
+                        const double weight = weights.at(index).toDouble(&ok);
+                        const QString size = dimensions.at(index);
+                        const QDateTime sealedAt = QDateTime::fromString(times.value(index), Qt::ISODateWithMs);
+                        if (!ok || !std::isfinite(weight) || weight <= 0 || weight > 100000
+                            || (size != QLatin1String("40x40x60") && size != QLatin1String("30x40x60"))
+                            || loadedUnsealedBoxes.contains(box)
+                            || (times.value(index) != QLatin1String("-") && sealedAtCol >= 0 && !sealedAt.isValid())) {
+                            sealError = QStringLiteral("箱号 %1 的已封箱信息无效或与其他行矛盾").arg(box);
+                            break;
+                        }
+                        if (loadedSeals.contains(box)) {
+                            const BoxSealInfo previous = loadedSeals.value(box);
+                            if (std::abs(previous.weightKg - weight) > 0.000001 || previous.dimensions != size
+                                || previous.sealedAt != sealedAt) {
+                                sealError = QStringLiteral("箱号 %1 在不同行中的封箱信息不一致").arg(box);
+                                break;
+                            }
+                        }
+                        loadedSeals.insert(box, {weight, size, sealedAt});
+                    } else {
+                        sealError = QStringLiteral("箱号 %1 的封箱状态应为“已封箱”或“未封箱”").arg(box);
+                        break;
+                    }
+                }
+            }
+            if (!sealError.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("封箱信息错误"),
+                    QStringLiteral("第 %1 行：%2。\n当前装箱数据未作修改。").arg(r + 1).arg(sealError));
+                return;
+            }
+        } else if ((weightCol >= 0 && !cells.value(weightCol).trimmed().isEmpty())
+                   || (dimensionsCol >= 0 && !cells.value(dimensionsCol).trimmed().isEmpty())) {
+            QMessageBox::warning(this, QStringLiteral("封箱信息不完整"),
+                QStringLiteral("文件包含箱重或箱规，但缺少“封箱状态”列，当前装箱数据未作修改。"));
+            return;
+        }
         loadedPositionForBox = std::move(nextPositionForBox);
         loadedBoxForPosition = std::move(nextBoxForPosition);
 
@@ -2553,6 +3359,15 @@ void MainWindow::loadPackingList()
             for (int slot = 1; slot < group.boxIds.size(); ++slot)
                 fiveBoxesBalanced = fiveBoxesBalanced
                     && loadedCountsForBox(group.boxIds.at(slot)) == firstCounts;
+            int sealCount = 0;
+            for (const QString &box : group.boxIds)
+                sealCount += loadedSeals.contains(box) ? 1 : 0;
+            if (sealCount > 0 && (sealCount != 5 || !fiveBoxesBalanced)) {
+                QMessageBox::warning(this, QStringLiteral("分仓封箱信息错误"),
+                    QStringLiteral("第 %1 组必须同时具有完整的5箱重量与箱规，且五箱商品数量一致。\n当前装箱数据未作修改。")
+                        .arg(group.number));
+                return;
+            }
             group.completed = fiveBoxesBalanced;
             nextWarehouseGroups.append(group);
         }
@@ -2564,6 +3379,11 @@ void MainWindow::loadPackingList()
         }
     }
 
+    sealedBoxes = std::move(loadedSeals);
+    reopenedBoxes.clear();
+    sealEditingBox.clear();
+    ui->sealWeightInput->setValue(0);
+    ui->sealSizeCombo->setCurrentIndex(-1);
     records = std::move(loadedRecords);
     boxes = std::move(loadedBoxes);
     packingPlan = std::move(nextPlan);

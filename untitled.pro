@@ -1,7 +1,7 @@
 QT += widgets network openglwidgets core-private
 
 CONFIG += c++17
-VERSION = 11.13.14
+VERSION = 12.19.14
 DEFINES += SCAN_PACK_VERSION=\\\"$$VERSION\\\"
 win32:LIBS += -lwinmm
 

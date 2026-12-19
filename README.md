@@ -1,6 +1,6 @@
 # Scan and Pack
 
-Current version: **11.13.14**.
+Current version: **12.19.14**.
 
 [简体中文](README.zh-CN.md)
 
@@ -11,11 +11,21 @@ The interface uses a light industrial dashboard design so operators can quickly 
 ## Features
 
 - Receives 10-character FNSKU scans and clears the input automatically.
+- Seals loose-packing boxes after entering a positive weight in kg (three decimals) and selecting 40x40x60 or 30x40x60 cm dimensions. Empty boxes cannot be sealed.
+- Automatically creates the next unused box ID, preserving trailing zero padding; IDs without a numeric suffix continue with `-1`.
+- Disables deletion and further scanning for sealed boxes. Weight, dimensions, seal time and locks survive autosave/restore and Excel export/import; older packing lists remain compatible.
+- In loose-packing mode, click “Reopen for adjustment” next to a sealed box ID in the packing history to select and reopen that box. The previous weight and dimensions are filled in for review. Resealing keeps the original box ID.
+- Rolls back sealing and next-box creation if the atomic session save fails.
 - Requires a box number before accepting a scan.
 - Provides loose-packing mode and a parallel five-box warehouse mode.
 - The five-box mode has no reference box: create one complete group of five box IDs first (sequential defaults, editable individually or by bulk paste), then each FNSKU is routed to the box position with the lowest real count (normally 1→2→3→4→5).
-- Shows the destination position and box ID prominently after each scan, and validates that all five boxes contain identical SKU quantities before a group is completed.
+- Shows the destination position and box ID prominently after each scan, and validates that all five boxes contain identical SKU quantities before opening the five-box sealing dialog.
+- Collects a positive weight in kg (three decimals) and either 40x40x60 or 30x40x60 cm dimensions for each of the five boxes. The first box automatically fills the remaining boxes' weight and dimension fields until those fields are individually adjusted. An “Apply first box to the other four” action replaces all four boxes' values and resumes automatic filling.
+- Completes and locks a new warehouse group only after all five boxes' sealing details are saved together. Cancelling the dialog or a failed atomic save leaves the new group unfinished, with its scan records preserved.
+- Keeps older completed warehouse groups locked and provides a “Fill in five-box weight and dimensions” action on their history cards. All completed groups need these details before an Excel packing list can be exported; saved details survive restart and Excel export/import.
+- In warehouse mode, reopen a completed group from its history card, then validate all five boxes and reseal them after editing. Use “Continue packing” on another unfinished group to switch to it. Autosave preserves reopened boxes and their previous measurements.
 - Provides a confirmed “Clear current packing data” action that resets scans, box IDs, and warehouse groups while preserving the packing plan and product index.
+- Provides a separate “Clear packing plan” action under packing files that retains scans, boxes, and sealing information.
 - Displays warehouse history as five-box groups, including empty boxes, per-box counts, group totals and collapsible item details. Completed groups collapse and lock; loose mode retains box/FNSKU history.
 - Creates groups atomically after validating all five IDs, blocks a new group until the active group is completed, and preserves slot mappings when completing partial groups from older sessions.
 - Shows large, high-contrast quantities and supports removing one scanned unit.
@@ -109,3 +119,7 @@ Scan_and_pack/
 - Treat exported packing lists as operational business data.
 - If the Lingxing token expires, update the local `token.txt` through the application.
 
+
+## Sealing workflow test
+
+Build `tests/loose_sealing_smoke.pro` and set `SCAN_PACK_TEST_RUNTIME` to a fresh, existing absolute directory before running it. This isolates all test data from production sessions. Optional `SEAL_TEST_WIDTH` and `SEAL_TEST_HEIGHT` select the window size. The test covers validation, sequential IDs, logical locks, restart, Excel roundtrip, save-failure rollback and legacy data.

@@ -18,6 +18,7 @@ class QNetworkAccessManager;
 class QWidget;
 class QLabel;
 class QLineEdit;
+class QPushButton;
 class QScrollArea;
 class QTextEdit;
 
@@ -68,7 +69,18 @@ private:
         bool completed = false;
     };
 
+    struct BoxSealInfo {
+        double weightKg = 0;
+        QString dimensions;
+        QDateTime sealedAt;
+    };
+
     void createBox();
+    void sealCurrentBox();
+    void reopenBox(const QString &box);
+    void updateSealUi();
+    QString nextBoxNumber(const QString &box) const;
+    bool isBoxLocked(const QString &box) const;
     void createWarehouseGroup();
     void focusPackingInput();
     void switchBox(int offset);
@@ -77,6 +89,7 @@ private:
     void rebuildHistory();
     void clearRecords();
     void confirmClearPackingData();
+    void confirmClearPackingPlan();
     void exportPackingList();
     void exportUnifiedPackingList();
     void importUnifiedPackingPlan();
@@ -86,11 +99,14 @@ private:
     void importPackingPlan();
     void rebuildPackingPlan();
     void showPackingLocations(const QString &sku, const QString &fnsku);
-    void saveSessionState();
+    bool saveSessionState();
     void restoreSessionState();
     void setPackingMode(int index);
     void updateModeUi();
     void completeWarehouseGroup();
+    void activateWarehouseGroup(int number);
+    bool enterWarehouseSealInfo(WarehouseGroup &group);
+    bool warehouseGroupSealed(const WarehouseGroup &group) const;
     WarehouseGroup *warehouseGroupForBox(const QString &box);
     const WarehouseGroup *warehouseGroupForBox(const QString &box) const;
     WarehouseGroup *openWarehouseGroup();
@@ -127,9 +143,15 @@ private:
     QVBoxLayout *warehouseHistoryLayout = nullptr;
     QVBoxLayout *packingPlanLayout = nullptr;
     QVBoxLayout *warehousePackingPlanLayout = nullptr;
+    QPushButton *clearPackingPlanButton = nullptr;
+    QPushButton *warehouseClearPackingPlanButton = nullptr;
     QVector<ScanRecord> records;
     QVector<PackingPlanItem> packingPlan;
     QStringList boxes;
+    QHash<QString, BoxSealInfo> sealedBoxes;
+    // Previous measurements for open boxes. Only sealedBoxes locks a box.
+    QHash<QString, BoxSealInfo> reopenedBoxes;
+    QString sealEditingBox;
     int currentBoxIndex = -1;
     QNetworkAccessManager *networkManager = nullptr;
     QVector<ProductIndexRecord> syncingProducts;
