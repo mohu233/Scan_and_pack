@@ -2,11 +2,23 @@
 
 当前版本：**12.19.14**。
 
-[English](README.md)
+[English](README.md#english)
 
 扫码装箱是一款面向仓库和车间作业的 Windows 桌面程序。程序通过扫码枪接收10位 Amazon FNSKU，将商品记录到指定箱号，对照导入的装箱计划实时统计已装数量和差额，并可输出 Excel 装箱单。
 
 界面采用浅色工业看板设计，重点突出当前箱号、最近扫码、已装数量和计划差额，方便操作员在仓库环境中快速确认作业状态。
+
+## 与发货自动化衔接
+
+扫描 FNSKU，封好每个有商品的箱子，再输出 Excel 装箱单。第 001 步可直接读取这份 `.xlsx`，校验 SKU、FNSKU、逐箱数量、重量、箱规和封箱状态后，通过紫鸟创建亚马逊 FBA 货件。[紫鸟仓库刷新助手](https://github.com/mohu233/ziniao-shipping-automation)
+
+在发货项目目录中，把导出的装箱单传给第 001 步。下面以海运为例。空运使用 `--mode air`，只校验文件时加上 `--validate-only`。
+
+```powershell
+python "001刷仓库.py" --workbook "装箱单.xlsx" --mode sea
+```
+
+第 004 步根据亚马逊货件结果在领星同步 STA，再下载并核对领星装箱单。同一发货批次也用于生成报关和 SKU 推送文件，以及填写物流下单 Excel。
 
 ## 主要功能
 
