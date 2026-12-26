@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/app">
+        <file>scan-and-pack.png</file>
+    </qresource>
+</RCC>

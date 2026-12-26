@@ -2,27 +2,28 @@
 #include "ui_mainwindow.h"
 
 #include <QApplication>
+#include <QBuffer>
 #include <QFileDialog>
 #include <QFile>
 #include <QDir>
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QLabel>
+#include <QLockFile>
 #include <QMessageBox>
 #include <QMap>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProgressDialog>
+#include <QProcess>
 #include <QRegularExpression>
-#include <QUuid>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QSettings>
 #include <QStandardPaths>
+#include <QStatusBar>
 #include <QPushButton>
 #include <QLineEdit>
 #include <QDoubleSpinBox>
@@ -119,6 +120,52 @@ QString dataDirectory()
                              .filePath(QStringLiteral("扫码入库"));
     QDir().mkpath(path);
     return path;
+}
+
+struct LingxingIndexSettings
+{
+    QString config;
+    QString python;
+
+    bool ready() const { return QFileInfo(config).isFile() && QFileInfo(python).isFile(); }
+};
+
+LingxingIndexSettings lingxingIndexSettings()
+{
+    const QSettings scanner(QStringLiteral("ScanAndPack"), QStringLiteral("ScanAndPack"));
+    const QSettings warehouse(QStringLiteral("ShipmentWorkbench"), QStringLiteral("ShipmentWorkbench"));
+    const QDir app(QCoreApplication::applicationDirPath());
+    const QString warehouseRoot = warehouse.value(QStringLiteral("engine/root")).toString();
+    const QString warehouseConfig = warehouseRoot.isEmpty() ? QString()
+        : QDir(warehouseRoot).filePath(QStringLiteral("config.yaml"));
+    const QString installedWorkbench = QDir(qEnvironmentVariable("LOCALAPPDATA"))
+        .absoluteFilePath(QStringLiteral("Programs/ShipmentWorkbench"));
+    QString config = scanner.value(QStringLiteral("lingxing/config")).toString();
+    if (config.isEmpty()) {
+        for (const QString &candidate : {warehouseConfig, app.filePath(QStringLiteral("config.yaml")),
+                 QDir(installedWorkbench).filePath(QStringLiteral("engine/config.yaml")),
+                 QStringLiteral("E:/文件/刷仓库/config.yaml")}) {
+            if (QFileInfo(candidate).isFile()) {
+                config = candidate;
+                break;
+            }
+        }
+    }
+    QString python = scanner.value(QStringLiteral("lingxing/python")).toString();
+    if (python.isEmpty()) {
+        QString found = QStandardPaths::findExecutable(QStringLiteral("python"));
+        if (QDir::fromNativeSeparators(found).contains(QStringLiteral("/WindowsApps/"), Qt::CaseInsensitive))
+            found.clear();
+        for (const QString &candidate : {app.filePath(QStringLiteral("python/python.exe")),
+                 QDir(installedWorkbench).filePath(QStringLiteral("python/python.exe")),
+                 warehouse.value(QStringLiteral("engine/python")).toString(), found}) {
+            if (QFileInfo(candidate).isFile()) {
+                python = candidate;
+                break;
+            }
+        }
+    }
+    return {config, python};
 }
 
 void playPackedAnnouncement()
@@ -335,27 +382,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->pushButton_wh_open_index, &QPushButton::clicked, this, &MainWindow::on_pushButton_9_clicked);
     connect(ui->tabWidget, &QTabWidget::currentChanged, this, &MainWindow::setPackingMode);
     connect(ui->completeBoxButton, &QPushButton::clicked, this, &MainWindow::completeWarehouseGroup);
-    const QString tokenPath = QDir(dataDirectory()).filePath("token.txt");
-    if (!QFileInfo::exists(tokenPath)) {
-        QFile tokenFile(tokenPath);
-        if (tokenFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            tokenFile.write("# 请将领星 ERP 请求头中的 auth-token 粘贴到此文件。\n");
-            tokenFile.close();
-        }
-    }
-    const auto openTokenFile = [this, tokenPath] {
-        if (!QFileInfo::exists(tokenPath)) {
-            QFile tokenFile(tokenPath);
-            if (tokenFile.open(QIODevice::WriteOnly | QIODevice::Text))
-                tokenFile.write("# 请将领星 ERP 请求头中的 auth-token 粘贴到此文件。\n");
-        }
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(tokenPath)))
-            QMessageBox::warning(this, QStringLiteral("打开失败"),
-                QStringLiteral("无法打开 token.txt，请检查系统是否有关联的文本编辑器。"));
-    };
-    connect(ui->pushButton_2, &QPushButton::clicked, this, openTokenFile);
-    connect(ui->pushButton_wh_token, &QPushButton::clicked, this, openTokenFile);
-    networkManager = new QNetworkAccessManager(this);
+    connect(ui->pushButton_2, &QPushButton::clicked, this, &MainWindow::configureLingxingIndex);
+    connect(ui->pushButton_wh_token, &QPushButton::clicked, this, &MainWindow::configureLingxingIndex);
     loadProductIndexXlsx();
     updateIndexUi(productIndex.size());
     restoreSessionState();
@@ -366,6 +394,11 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    if (indexProcess) {
+        indexProcess->disconnect(this);
+        indexProcess->kill();
+        indexProcess->waitForFinished(1000);
+    }
     saveSessionState();
     delete ui;
 }
@@ -434,6 +467,8 @@ void MainWindow::setIndexSyncUi(bool syncing, const QString &text)
     const QString buttonText = text.isEmpty() ? QStringLiteral("更新索引表") : text;
     ui->pushButton_8->setEnabled(!syncing);
     ui->pushButton_wh_update_index->setEnabled(!syncing);
+    ui->pushButton_2->setEnabled(!syncing);
+    ui->pushButton_wh_token->setEnabled(!syncing);
     ui->pushButton_8->setText(buttonText);
     ui->pushButton_wh_update_index->setText(buttonText);
 }
@@ -3502,128 +3537,272 @@ void MainWindow::loadPackingListLegacy()
     focusPackingInput();
 }
 
-void MainWindow::on_pushButton_8_clicked()
+bool MainWindow::configureLingxingIndex()
 {
-    if (!syncingProducts.isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("提示"), QStringLiteral("索引正在更新，请稍候。"));
-        return;
-    }
-    const QString tokenPath = QDir(dataDirectory()).filePath("token.txt");
-    QFile tokenFile(tokenPath);
-    if (!tokenFile.exists()) {
-        if (tokenFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            tokenFile.write("# 请将领星 ERP 请求头中的 auth-token 粘贴到此文件。\n");
-            tokenFile.close();
+    const LingxingIndexSettings current = lingxingIndexSettings();
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("领星配置"));
+    dialog.resize(660, 0);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *help = new QLabel(QStringLiteral("复用刷仓库保存的领星网页登录账号。索引更新会用 Chrome 或 Edge 登录，网页要求验证时请在浏览器完成。"));
+    help->setWordWrap(true);
+    layout->addWidget(help);
+    auto *form = new QFormLayout;
+    layout->addLayout(form);
+    const auto pathField = [&](const QString &label, const QString &value, const QString &filter,
+                               const QString &name) {
+        auto *row = new QWidget;
+        auto *line = new QHBoxLayout(row);
+        line->setContentsMargins(0, 0, 0, 0);
+        auto *edit = new QLineEdit(QDir::toNativeSeparators(value));
+        edit->setObjectName(name);
+        auto *browse = new QPushButton(QStringLiteral("浏览…"));
+        line->addWidget(edit, 1);
+        line->addWidget(browse);
+        form->addRow(label, row);
+        connect(browse, &QPushButton::clicked, &dialog, [edit, &dialog, label, filter] {
+            const QString file = QFileDialog::getOpenFileName(&dialog, label, edit->text(), filter);
+            if (!file.isEmpty())
+                edit->setText(QDir::toNativeSeparators(file));
+        });
+        return edit;
+    };
+    auto *config = pathField(QStringLiteral("领星账号配置"), current.config,
+                             QStringLiteral("YAML 配置 (*.yaml *.yml)"), QStringLiteral("lingxingConfigFile"));
+    auto *python = pathField(QStringLiteral("Python 程序"), current.python,
+                             QStringLiteral("Python 程序 (*.exe)"), QStringLiteral("lingxingPythonProgram"));
+
+    auto *status = new QLabel;
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Save)->setText(QStringLiteral("保存"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const QString configFile = QDir::fromNativeSeparators(config->text().trimmed());
+        const QString pythonProgram = QDir::fromNativeSeparators(python->text().trimmed());
+        if (!QFileInfo(configFile).isFile()) {
+            status->setText(QStringLiteral("请选择含已保存领星网页账号的 config.yaml。"));
+            return;
         }
-        QMessageBox::warning(this, QStringLiteral("缺少Token"),
-            QStringLiteral("已创建Token文件，请填写后重新更新：\n%1").arg(tokenPath));
-        return;
-    }
-    if (!tokenFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QMessageBox::warning(this, QStringLiteral("缺少Token"),
-            QStringLiteral("无法读取：\n%1").arg(tokenPath));
-        return;
-    }
-    const QString token = QString::fromUtf8(tokenFile.readAll()).trimmed();
-    if (token.isEmpty() || token.startsWith('#')) {
-        QMessageBox::warning(this, QStringLiteral("缺少Token"),
-            QStringLiteral("请在以下文件中填写领星 auth-token：\n%1").arg(tokenPath));
-        return;
-    }
-    syncingProducts.clear();
-    indexAuthToken = token;
-    setIndexSyncUi(true, QStringLiteral("正在更新 0 条..."));
-    requestIndexPage(0, 1);
+        if (!QFileInfo(pythonProgram).isFile()) {
+            status->setText(QStringLiteral("请选择自带 Playwright 的刷仓库内置 Python，或选择已安装 Playwright 的 Python。"));
+            return;
+        }
+        QSettings settings(QStringLiteral("ScanAndPack"), QStringLiteral("ScanAndPack"));
+        settings.setValue(QStringLiteral("lingxing/config"), QFileInfo(configFile).absoluteFilePath());
+        settings.setValue(QStringLiteral("lingxing/python"), QFileInfo(pythonProgram).absoluteFilePath());
+        dialog.accept();
+    });
+    layout->addWidget(buttons);
+    return dialog.exec() == QDialog::Accepted;
 }
 
-void MainWindow::requestIndexPage(int offset, int sequence)
+void MainWindow::on_pushButton_8_clicked()
 {
-    QNetworkRequest request(QUrl("https://gw.lingxingerp.com/listing-api/api/product/showOnline"));
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json;charset=UTF-8");
-    request.setRawHeader("accept", "application/json, text/plain, */*");
-    request.setRawHeader("ak-client-type", "web");
-    request.setRawHeader("ak-origin", "https://erp.lingxing.com");
-    request.setRawHeader("referer", "https://erp.lingxing.com/");
-    request.setRawHeader("auth-token", indexAuthToken.toUtf8());
-    request.setRawHeader("x-ak-company-id", "901667755596284416");
-    request.setRawHeader("x-ak-env-key", "SAAS-158");
-    request.setRawHeader("x-ak-language", "zh");
-    request.setRawHeader("x-ak-platform", "1");
-    request.setRawHeader("x-ak-request-id", QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8());
-    request.setRawHeader("x-ak-request-source", "erp");
-    request.setRawHeader("x-ak-uid", "11098176");
-    request.setRawHeader("x-ak-version", "3.9.1.3.0.001");
-    request.setRawHeader("x-ak-zid", "11031634");
+    if (indexProcess)
+        return;
+    LingxingIndexSettings settings = lingxingIndexSettings();
+    if (!settings.ready()) {
+        if (!configureLingxingIndex())
+            return;
+        settings = lingxingIndexSettings();
+        if (!settings.ready())
+            return;
+    }
 
-    QJsonObject body{{"offset", offset}, {"length", 200}, {"search_field", "msku"},
-        {"pvi_ids", ""}, {"exact_search", 0}, {"sids", "17622"}, {"status", ""},
-        {"is_pair", ""}, {"fulfillment_channel_type", ""}, {"global_tag_ids", ""},
-        {"req_time_sequence", QString("/listing-api/api/product/showOnline$$%1").arg(sequence)}};
-    QNetworkReply *reply = networkManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, offset, sequence] {
-        const QByteArray bytes = reply->readAll();
-        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        reply->deleteLater();
-        auto finishWithError = [this](const QString &message) {
-            syncingProducts.clear();
-            indexAuthToken.clear();
-            setIndexSyncUi(false);
-            QMessageBox::critical(this, QStringLiteral("更新失败"), message);
-        };
-        if (httpStatus == 401 || httpStatus == 403) {
-            finishWithError(QStringLiteral("auth-token 已过期，请登录领星后更新 token.txt。"));
-            return;
+    const QString worker = indexWorkerDirectory.filePath(QStringLiteral("inventory.py"));
+    if (!indexWorkerDirectory.isValid()
+        || (!QFileInfo::exists(worker) && !QFile::copy(QStringLiteral(":/lingxing/inventory.py"), worker))) {
+        QMessageBox::warning(this, QStringLiteral("更新失败"), QStringLiteral("无法准备领星网页登录程序。"));
+        return;
+    }
+
+    auto *process = new QProcess(this);
+    indexProcess = process;
+    indexProgressBuffer.clear();
+    setIndexSyncUi(true, QStringLiteral("正在更新索引…"));
+    ui->statusbar->showMessage(QStringLiteral("正在打开领星网页登录。"));
+    connect(process, &QProcess::readyReadStandardError, this, [this, process] {
+        static const QByteArray prefix("INDEX_STATUS ");
+        indexProgressBuffer.append(process->readAllStandardError());
+        qsizetype end;
+        while ((end = indexProgressBuffer.indexOf('\n')) >= 0) {
+            const QByteArray line = indexProgressBuffer.first(end);
+            indexProgressBuffer.remove(0, end + 1);
+            if (line.startsWith(prefix))
+                ui->statusbar->showMessage(QString::fromUtf8(line.sliced(prefix.size()).trimmed()));
         }
-        QJsonParseError error;
-        const QJsonDocument document = QJsonDocument::fromJson(bytes, &error);
-        if (error.error != QJsonParseError::NoError || !document.isObject()) {
-            finishWithError(QStringLiteral("接口响应不是有效JSON：%1").arg(error.errorString()));
-            return;
+    });
+    connect(process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finishWebIndex(QStringLiteral("无法启动 Python，请检查领星配置里的程序路径。"));
+    });
+    connect(process, &QProcess::finished, this, [this, process](int code, QProcess::ExitStatus exitStatus) {
+        const QJsonObject result = QJsonDocument::fromJson(process->readAllStandardOutput()).object();
+        const QJsonValue rows = result.value(QStringLiteral("rows"));
+        QString summary;
+        QString error;
+        if (exitStatus == QProcess::NormalExit && code == 0 && result.value(QStringLiteral("ok")).toBool() && rows.isArray()) {
+            error = applyWebIndex(rows.toArray(), summary);
+        } else {
+            error = result.value(QStringLiteral("error")).toString();
+            if (error.isEmpty())
+                error = QStringLiteral("没有读到可用的领星索引，请检查 Python 和网页登录后重试。");
         }
-        const QJsonObject root = document.object();
-        if (root.value("code").toInt() != 1) {
-            finishWithError(QStringLiteral("领星接口返回错误：%1").arg(root.value("msg").toString()));
-            return;
+        finishWebIndex(error);
+        if (error.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("更新完成"), summary);
+            focusPackingInput();
         }
-        const QJsonObject data = root.value("data").toObject();
-        const QJsonArray list = data.value("list").toArray();
-        for (const QJsonValue &value : list) {
-            const QJsonObject item = value.toObject();
-            ProductIndexRecord record;
-            record.fnsku = item.value("fnsku").toString().trimmed();
-            record.msku = item.value("msku").toString();
-            record.sku = item.value("local_sku").toString();
-            if (record.sku.isEmpty()) record.sku = record.msku;
-            record.asin = item.value("asin").toString();
-            record.title = item.value("item_name").toString();
-            record.seller = item.value("seller_name").toString();
-            record.imageUrl = item.value("small_image_url").toString();
-            if (!record.fnsku.isEmpty()) syncingProducts.append(record);
-        }
-        setIndexSyncUi(true, QStringLiteral("正在更新 %1 条...").arg(syncingProducts.size()));
-        const int total = data.value("total").toInt();
-        if (!list.isEmpty() && offset + list.size() < total) {
-            requestIndexPage(offset + list.size(), sequence + 1);
-            return;
-        }
-        productIndex.clear();
-        for (const auto &record : syncingProducts) productIndex.insert(record.fnsku, record);
-        updateIndexUi(productIndex.size());
-        const QString path = QDir(dataDirectory()).filePath("fnsku_sku_index.xlsx");
-        const bool saved = writeProductIndexXlsx(path);
-        const int count = productIndex.size();
-        syncingProducts.clear();
-        indexAuthToken.clear();
-        setIndexSyncUi(false);
-        if (saved)
-            QMessageBox::information(this, QStringLiteral("更新完成"),
-                QStringLiteral("已建立 %1 条 FNSKU 索引。\n%2").arg(count).arg(path));
-        else
-            QMessageBox::warning(this, QStringLiteral("写入失败"), QStringLiteral("无法保存索引文件：%1").arg(path));
+    });
+    process->setWorkingDirectory(indexWorkerDirectory.path());
+    process->start(settings.python, {
+        QStringLiteral("-B"), QStringLiteral("-u"), QStringLiteral("-X"), QStringLiteral("utf8"),
+        worker, QStringLiteral("--config"), settings.config
     });
 }
 
-bool MainWindow::writeProductIndexXlsx(const QString &path) const
+void MainWindow::finishWebIndex(const QString &error)
+{
+    indexProcess->disconnect(this);
+    indexProcess->deleteLater();
+    indexProcess = nullptr;
+    setIndexSyncUi(false);
+    ui->statusbar->clearMessage();
+    if (!error.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("更新失败"), error);
+        focusPackingInput();
+    }
+}
+
+QString MainWindow::applyWebIndex(const QJsonArray &rows, QString &summary)
+{
+    const QString path = QDir(dataDirectory()).filePath(QStringLiteral("fnsku_sku_index.xlsx"));
+    QLockFile lock(path + QStringLiteral(".lock"));
+    if (!lock.tryLock())
+        return QStringLiteral("索引正在由另一个扫码装箱窗口更新，请稍后重试。");
+
+    const bool indexExists = QFileInfo::exists(path);
+    QHash<QString, ProductIndexRecord> updated;
+    if (indexExists) {
+        const QString readError = readProductIndexXlsx(path, updated);
+        if (!readError.isEmpty())
+            return readError;
+    }
+
+    const auto disagrees = [](const QString &first, const QString &second) {
+        return !first.isEmpty() && !second.isEmpty() && first != second;
+    };
+    const auto mappingDiffers = [&](const ProductIndexRecord &first, const ProductIndexRecord &second) {
+        return disagrees(first.msku, second.msku) || disagrees(first.asin, second.asin)
+            || disagrees(first.sku, second.sku);
+    };
+    QHash<QString, ProductIndexRecord> incoming;
+    QSet<QString> conflicts;
+    QHash<QString, QSet<QString>> aliasCodes;
+    const auto addAliases = [&](const ProductIndexRecord &record) {
+        for (const QString &alias : {record.sku, record.msku}) {
+            if (!alias.isEmpty())
+                aliasCodes[alias.toUpper()].insert(record.fnsku);
+        }
+    };
+    for (const auto &record : std::as_const(updated))
+        addAliases(record);
+
+    int invalid = 0;
+    static const QRegularExpression fnskuPattern(QStringLiteral("^[A-Z0-9]{10}$"));
+    for (const QJsonValue &value : rows) {
+        const QJsonObject object = value.toObject();
+        const auto field = [&](const char *name) { return object.value(QLatin1String(name)).toString().trimmed(); };
+        ProductIndexRecord record{field("fnsku").toUpper(), field("sku"), field("seller_sku"), field("asin"),
+                                 field("title"), field("seller"), field("image_url")};
+        if (!fnskuPattern.match(record.fnsku).hasMatch() || record.msku.isEmpty() || record.asin.isEmpty()) {
+            ++invalid;
+            continue;
+        }
+        auto previous = incoming.find(record.fnsku);
+        if (previous != incoming.end()) {
+            if (mappingDiffers(previous.value(), record))
+                conflicts.insert(record.fnsku);
+            if (previous->sku.isEmpty()) previous->sku = record.sku;
+            if (previous->title.isEmpty()) previous->title = record.title;
+            if (previous->seller.isEmpty()) previous->seller = record.seller;
+            if (previous->imageUrl.isEmpty()) previous->imageUrl = record.imageUrl;
+        } else {
+            incoming.insert(record.fnsku, record);
+        }
+        addAliases(record);
+    }
+    if (incoming.isEmpty())
+        return QStringLiteral("领星未返回可用于扫码的 FNSKU、MSKU 与 ASIN。");
+
+    int added = 0;
+    int changed = 0;
+    for (auto record : std::as_const(incoming)) {
+        if (conflicts.contains(record.fnsku))
+            continue;
+        auto existing = updated.find(record.fnsku);
+        const auto ownsAlias = [&](const QString &alias) { return aliasCodes.value(alias.toUpper()).size() <= 1; };
+        if (existing == updated.end()) {
+            if (!ownsAlias(record.sku) || !ownsAlias(record.msku)) {
+                conflicts.insert(record.fnsku);
+                continue;
+            }
+            if (record.sku.isEmpty()) record.sku = record.msku;
+            updated.insert(record.fnsku, record);
+            ++added;
+            continue;
+        }
+        ProductIndexRecord previous = existing.value();
+        if (previous.sku == previous.msku && record.msku == previous.msku && ownsAlias(record.sku))
+            previous.sku.clear(); // Older refreshes stored the MSKU as the local SKU when it was missing.
+        if (mappingDiffers(previous, record)
+            || (previous.sku.isEmpty() && !ownsAlias(record.sku))
+            || (previous.msku.isEmpty() && !ownsAlias(record.msku))) {
+            conflicts.insert(record.fnsku);
+            continue;
+        }
+        if (record.sku.isEmpty()) record.sku = existing->sku.isEmpty() ? record.msku : existing->sku;
+        if (record.title.isEmpty()) record.title = existing->title;
+        if (record.seller.isEmpty()) record.seller = existing->seller;
+        if (record.imageUrl.isEmpty()) record.imageUrl = existing->imageUrl;
+        if (record.sku != existing->sku || record.msku != existing->msku || record.asin != existing->asin
+            || record.title != existing->title || record.seller != existing->seller || record.imageUrl != existing->imageUrl) {
+            existing.value() = record;
+            ++changed;
+        }
+    }
+
+    QString backup;
+    if (added || changed) {
+        if (indexExists) {
+            const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+            backup = QDir(dataDirectory()).filePath(QStringLiteral("fnsku_sku_index-更新前-%1.xlsx").arg(stamp));
+            if (!QFile::copy(path, backup))
+                return QStringLiteral("无法备份扫码索引表，请关闭正在使用索引表的程序后重试。");
+        }
+        if (!writeProductIndexXlsx(path, updated))
+            return QStringLiteral("无法保存索引表，请关闭 Excel 或 WPS 并检查目录写入权限。");
+    }
+
+    productIndex.swap(updated);
+    updateIndexUi(productIndex.size());
+    rebuildHistory();
+    rebuildPackingPlan();
+    summary = QStringLiteral("新增 %1 条，更新 %2 条。当前有效索引 %3 条。").arg(added).arg(changed).arg(productIndex.size());
+    if (!conflicts.isEmpty())
+        summary += QStringLiteral("\n跳过 %1 个有冲突的 FNSKU。已有映射已保留。").arg(conflicts.size());
+    if (invalid)
+        summary += QStringLiteral("\n跳过 %1 条缺少有效标识的记录。").arg(invalid);
+    if (!backup.isEmpty())
+        summary += QStringLiteral("\n原表备份位于 %1。").arg(QDir::toNativeSeparators(backup));
+    return {};
+}
+
+bool MainWindow::writeProductIndexXlsx(const QString &path, const QHash<QString, ProductIndexRecord> &index) const
 {
     QString sheet = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
                     "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>";
@@ -3637,11 +3816,18 @@ bool MainWindow::writeProductIndexXlsx(const QString &path) const
     addRow(1, {"FNSKU", "SKU", "MSKU", "ASIN", QStringLiteral("商品标题"),
                QStringLiteral("店铺"), QStringLiteral("图片")});
     int rowNumber = 2;
-    for (const auto &record : syncingProducts)
+    QStringList codes = index.keys();
+    codes.sort();
+    for (const QString &code : codes) {
+        const auto &record = index.constFind(code).value();
         addRow(rowNumber++, {record.fnsku, record.sku, record.msku, record.asin,
                              record.title, record.seller, record.imageUrl});
+    }
     sheet += "</sheetData></worksheet>";
-    QZipWriter zip(path);
+    QByteArray workbook;
+    QBuffer buffer(&workbook);
+    if (!buffer.open(QIODevice::WriteOnly)) return false;
+    QZipWriter zip(&buffer);
     zip.setCompressionPolicy(QZipWriter::AutoCompress);
     zip.addFile("[Content_Types].xml", QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"));
     zip.addFile("_rels/.rels", QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"));
@@ -3649,37 +3835,41 @@ bool MainWindow::writeProductIndexXlsx(const QString &path) const
     zip.addFile("xl/_rels/workbook.xml.rels", QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"));
     zip.addFile("xl/worksheets/sheet1.xml", sheet.toUtf8());
     zip.close();
-    return zip.status() == QZipWriter::NoError;
+    if (zip.status() != QZipWriter::NoError) return false;
+    QSaveFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(workbook) == workbook.size() && file.commit();
 }
 
 void MainWindow::loadProductIndexXlsx()
 {
-    QString path = QDir(dataDirectory()).filePath("fnsku_sku_index.xlsx");
+    const QString path = QDir(dataDirectory()).filePath(QStringLiteral("fnsku_sku_index.xlsx"));
     if (!QFileInfo::exists(path)) {
-        writeProductIndexXlsx(path);
+        writeProductIndexXlsx(path, productIndex);
         return;
     }
-    QZipReader zip(path);
-    QXmlStreamReader reader(zip.fileData("xl/worksheets/sheet1.xml"));
-    QStringList cells;
-    QString cellText;
-    bool header = true;
-    while (!reader.atEnd()) {
-        reader.readNext();
-        if (reader.isStartElement() && (reader.name() == QLatin1String("t") || reader.name() == QLatin1String("v")))
-            cellText = reader.readElementText();
-        else if (reader.isEndElement() && reader.name() == QLatin1String("c")) {
-            cells.append(cellText); cellText.clear();
-        } else if (reader.isEndElement() && reader.name() == QLatin1String("row")) {
-            if (header) header = false;
-            else if (!cells.value(0).isEmpty()) {
-                ProductIndexRecord r{cells.value(0), cells.value(1), cells.value(2), cells.value(3),
-                                     cells.value(4), cells.value(5), cells.value(6)};
-                productIndex.insert(r.fnsku, r);
-            }
-            cells.clear();
+    readProductIndexXlsx(path, productIndex);
+}
+
+QString MainWindow::readProductIndexXlsx(const QString &path, QHash<QString, ProductIndexRecord> &index) const
+{
+    QString error;
+    const QVector<QStringList> rows = readSimpleXlsx(path, &error);
+    if (!error.isEmpty())
+        return QStringLiteral("无法读取当前扫码索引表，请检查文件是否可在 Excel 或 WPS 中打开。");
+    const QStringList header = rows.value(0);
+    if (header.value(0) != QStringLiteral("FNSKU") || header.value(1) != QStringLiteral("SKU")
+        || header.value(2) != QStringLiteral("MSKU") || header.value(3) != QStringLiteral("ASIN")) {
+        return QStringLiteral("当前文件的表头须包含 FNSKU、SKU、MSKU 和 ASIN，请检查扫码索引表。");
+    }
+    for (qsizetype i = 1; i < rows.size(); ++i) {
+        const auto &cells = rows.at(i);
+        if (!cells.value(0).isEmpty()) {
+            ProductIndexRecord record{cells.value(0).toUpper(), cells.value(1), cells.value(2), cells.value(3),
+                                      cells.value(4), cells.value(5), cells.value(6)};
+            index.insert(record.fnsku, record);
         }
     }
+    return {};
 }
 
 void MainWindow::on_pushButton_9_clicked()

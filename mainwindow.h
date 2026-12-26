@@ -2,10 +2,12 @@
 #define MAINWINDOW_H
 
 #include <QMainWindow>
+#include <QByteArray>
 #include <QDateTime>
 #include <QVector>
 #include <QHash>
 #include <QSet>
+#include <QTemporaryDir>
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -14,7 +16,8 @@ class MainWindow;
 QT_END_NAMESPACE
 
 class QVBoxLayout;
-class QNetworkAccessManager;
+class QJsonArray;
+class QProcess;
 class QWidget;
 class QLabel;
 class QLineEdit;
@@ -129,8 +132,11 @@ private:
     void updateIndexUi(int count);
     void setIndexSyncUi(bool syncing, const QString &text = QString());
     void applyIndustrialStyle();
-    void requestIndexPage(int offset, int sequence);
-    bool writeProductIndexXlsx(const QString &path) const;
+    bool configureLingxingIndex();
+    void finishWebIndex(const QString &error);
+    QString applyWebIndex(const QJsonArray &rows, QString &summary);
+    QString readProductIndexXlsx(const QString &path, QHash<QString, ProductIndexRecord> &index) const;
+    bool writeProductIndexXlsx(const QString &path, const QHash<QString, ProductIndexRecord> &index) const;
     void loadProductIndexXlsx();
 
 private slots:
@@ -153,10 +159,10 @@ private:
     QHash<QString, BoxSealInfo> reopenedBoxes;
     QString sealEditingBox;
     int currentBoxIndex = -1;
-    QNetworkAccessManager *networkManager = nullptr;
-    QVector<ProductIndexRecord> syncingProducts;
     QHash<QString, ProductIndexRecord> productIndex;
-    QString indexAuthToken;
+    QTemporaryDir indexWorkerDirectory;
+    QProcess *indexProcess = nullptr;
+    QByteArray indexProgressBuffer;
     PackingMode packingMode = PackingMode::Loose;
     QVector<WarehouseGroup> warehouseGroups;
     QSet<int> expandedWarehouseGroups;

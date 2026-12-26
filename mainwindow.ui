@@ -278,7 +278,7 @@
           <item>
            <widget class="QPushButton" name="pushButton_2">
             <property name="text">
-             <string>领星cookie</string>
+             <string>领星配置</string>
             </property>
            </widget>
           </item>
@@ -754,7 +754,7 @@
           <item>
            <widget class="QPushButton" name="pushButton_wh_token">
             <property name="text">
-             <string>领星cookie</string>
+             <string>领星配置</string>
             </property>
            </widget>
           </item>

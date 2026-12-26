@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/lingxing">
+        <file alias="inventory.py">lingxing/inventory.py</file>
+    </qresource>
+</RCC>

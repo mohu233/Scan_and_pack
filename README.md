@@ -49,8 +49,8 @@ python "001刷仓库.py" --workbook "装箱单.xlsx" --mode sea
   - 数量一致：`0`
 - 支持导入和输出 `.xlsx` 装箱单，并兼容 Excel/WPS 共享字符串格式。
 - 输出装箱单时记录 SKU、FNSKU、数量、箱号和时间戳。
-- 通过领星 ERP 接口自动分页更新 FNSKU/SKU 索引。
-- token 和索引表保存在安装目录之外，升级程序时不会被覆盖。
+- 通过领星网页登录分页更新扫码装箱使用的 FNSKU、SKU、MSKU 和 ASIN 索引。
+- 有变化时备份现有索引，再保存并立即加载更新后的映射。
 - 扫码成功后离线语音播报“已装箱”。
 - 导入和输出文件时默认打开 Windows 桌面。
 
@@ -60,12 +60,11 @@ python "001刷仓库.py" --workbook "装箱单.xlsx" --mode sea
 
 ```text
 %TEMP%\扫码入库\
-├── token.txt
 ├── fnsku_sku_index.xlsx
 └── packing_autosave.json
 ```
 
-文件不存在时程序会自动创建。`token.txt` 中只需填写领星 ERP 请求头里的 `auth-token`。请勿把 token、cookie 或包含店铺数据的索引表提交到 GitHub。
+在「领星配置」选择刷仓库已保存的 config.yaml 和 Python 程序。索引更新可使用刷仓库自带的 Python，或本机已安装 PyYAML 和 Playwright 的 Python。点「更新索引表」后在 Chrome 或 Edge 中完成需要的网页验证。索引表和备份保存在上述目录。
 
 ## 开发环境
 
@@ -129,7 +128,7 @@ Scan_and_pack/
 
 - 不要提交 token、cookie、请求头或包含店铺信息的索引表。
 - 输出的装箱单属于业务数据，应按仓库数据管理要求妥善保存。
-- 领星 token 过期后，可通过程序中的“领星cookie”按钮打开并更新 `token.txt`。
+- 领星更新使用本次网页登录会话，账号配置沿用已选择的配置文件。
 
 
 ## 封箱流程验证
@@ -189,8 +188,8 @@ Step 004 uses the Amazon shipment results to sync the STA in Lingxing, then down
   - complete: `0`
 - Imports and exports `.xlsx` packing lists, including Excel shared-string files.
 - Saves box numbers and timestamps in exported packing lists.
-- Updates the FNSKU/SKU index from Lingxing ERP with automatic pagination.
-- Stores the Lingxing token and generated index outside the installation directory.
+- Updates the scanner FNSKU, SKU, MSKU, and ASIN index through the signed-in Lingxing website.
+- Backs up the previous scanner index before saving any changes.
 - Plays an offline Chinese “packed” announcement after a successful scan.
 - Defaults file import and export dialogs to the Windows desktop.
 
@@ -200,12 +199,11 @@ Runtime data is stored in the current user's temporary directory:
 
 ```text
 %TEMP%\扫码入库\
-├── token.txt
 ├── fnsku_sku_index.xlsx
 └── packing_autosave.json
 ```
 
-Both files are created automatically when missing. Paste only the Lingxing ERP `auth-token` value into `token.txt`. Never commit tokens or private index data to Git.
+In Lingxing settings, choose the config.yaml saved by Shipment Workbench and its bundled Python, or select a local Python with PyYAML and Playwright installed. Choose Update product index and complete any verification in Chrome or Edge. The index and backups are stored in the directory above.
 
 ### Requirements
 
@@ -269,7 +267,7 @@ Scan_and_pack/
 
 - Do not commit `token.txt`, cookies, authentication headers, or generated seller index files.
 - Treat exported packing lists as operational business data.
-- If the Lingxing token expires, update the local `token.txt` through the application.
+- Each index refresh uses the current website session and the saved account selected in Lingxing settings.
 
 
 ### Sealing workflow test

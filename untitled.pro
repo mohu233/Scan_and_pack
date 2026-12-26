@@ -3,7 +3,18 @@ QT += widgets network openglwidgets core-private
 CONFIG += c++17
 VERSION = 12.19.14
 DEFINES += SCAN_PACK_VERSION=\\\"$$VERSION\\\"
-win32:LIBS += -lwinmm
+win32 {
+    LIBS += -lwinmm
+    # Keep the ICO path relative so MinGW can build in directories with Chinese names.
+    RC_FILE = assets/scan-and-pack.rc
+    SCAN_PACK_VERSION_PARTS = $$split(VERSION, .)
+    SCAN_PACK_RC_VERSION = $$join(SCAN_PACK_VERSION_PARTS, ",", , ",0")
+    SCAN_PACK_RC_VERSION_TEXT = $$join(SCAN_PACK_VERSION_PARTS, ".", , ".0")
+    DEFINES += SCAN_PACK_WINDOWS_VERSION=$$SCAN_PACK_RC_VERSION
+    DEFINES += SCAN_PACK_WINDOWS_VERSION_TEXT=$$SCAN_PACK_RC_VERSION_TEXT
+}
+
+RESOURCES += assets/app-icon.qrc assets/lingxing-index.qrc
 
 # Keep MinGW memory usage low on machines with a small/full system drive.
 QMAKE_CXXFLAGS_DEBUG -= -g
